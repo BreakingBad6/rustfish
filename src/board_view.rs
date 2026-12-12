@@ -1,3 +1,4 @@
+use crate::game::landing;
 use crate::pieces::PieceSet;
 use egui::{pos2, vec2, Align2, Color32, FontFamily, FontId, Pos2, Rect, Stroke, StrokeKind, Ui};
 use shakmaty::{Chess, File, Move, MoveList, Piece, Position, Rank, Square};
@@ -158,7 +159,7 @@ pub fn draw(
         );
     }
     if let Some(mv) = draw.last_move {
-        for sq in [mv.from(), Some(mv.to())].into_iter().flatten() {
+        for sq in [mv.from(), Some(landing(&mv))].into_iter().flatten() {
             painter.rect_filled(square_rect(board, sq, draw.flipped), 0, colors.last_move);
         }
     }
@@ -190,7 +191,7 @@ pub fn draw(
             if mv.from() != Some(from) {
                 continue;
             }
-            let rect = square_rect(board, mv.to(), draw.flipped);
+            let rect = square_rect(board, landing(mv), draw.flipped);
             if mv.is_capture() {
                 painter.circle_stroke(
                     rect.center(),
@@ -203,7 +204,7 @@ pub fn draw(
         }
     }
     if let Some(mv) = draw.highlight {
-        for sq in [mv.from(), Some(mv.to())].into_iter().flatten() {
+        for sq in [mv.from(), Some(landing(&mv))].into_iter().flatten() {
             let rect = square_rect(board, sq, draw.flipped).shrink(2.0);
             painter.rect_stroke(
                 rect,

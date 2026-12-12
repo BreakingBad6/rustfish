@@ -142,6 +142,29 @@ fn promotion_game_over_and_hints_off() {
     app.quit_engine();
 }
 #[test]
+fn castling_is_done_by_moving_the_king() {
+    let mut app = app_with_engine();
+    app.choose_side(Side::Both);
+    app.settings.hints = false;
+    app.settings_changed();
+    for uci in ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "g8f6"] {
+        app.play(
+            app.game
+                .move_from_uci(uci)
+                .expect("the move should be legal"),
+        );
+    }
+    let legal = app.game.legal_moves();
+    assert!(
+        !app.try_move(Square::E1, Square::H1, &legal),
+        "clicking the rook must not castle"
+    );
+    assert_eq!(app.game.sans().len(), 6);
+    assert!(app.try_move(Square::E1, Square::G1, &legal));
+    assert_eq!(app.game.sans()[6], "O-O");
+    app.quit_engine();
+}
+#[test]
 fn a_missing_engine_is_reported() {
     let mut app = App::new(Some("Z:/no/such/stockfish.exe".to_owned()));
     let failure = app

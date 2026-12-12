@@ -1,6 +1,6 @@
 use shakmaty::{
-    fen::Fen, san::SanPlus, uci::UciMove, CastlingMode, Chess, Color, EnPassantMode, KnownOutcome,
-    Move, MoveList, Position, Square,
+    fen::Fen, san::SanPlus, uci::UciMove, CastlingMode, Chess, Color, EnPassantMode, File,
+    KnownOutcome, Move, MoveList, Position, Square,
 };
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GameResult {
@@ -32,6 +32,15 @@ pub const START_FEN: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq 
 fn position_key(pos: &Chess) -> String {
     let fen = Fen::from_position(pos, EnPassantMode::PseudoLegal).to_string();
     fen.split_whitespace().take(4).collect::<Vec<_>>().join(" ")
+}
+pub fn landing(mv: &Move) -> Square {
+    match mv {
+        Move::Castle { king, rook } => {
+            let file = if rook > king { File::G } else { File::C };
+            Square::from_coords(file, king.rank())
+        }
+        _ => mv.to(),
+    }
 }
 pub struct Game {
     start: Chess,
@@ -180,7 +189,7 @@ impl Game {
     pub fn moves_between(&self, sq1: Square, sq2: Square) -> Vec<Move> {
         self.legal_moves()
             .iter()
-            .filter(|mv| mv.from() == Some(sq1) && mv.to() == sq2)
+            .filter(|mv| mv.from() == Some(sq1) && landing(mv) == sq2)
             .copied()
             .collect()
     }
@@ -188,7 +197,7 @@ impl Game {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shakmaty::Square;
+    use shakmaty::{Role, Square};
     fn game_from_uci(moves: &[&str]) -> Game {
         let mut game = Game::new();
         for uci in moves {
@@ -272,6 +281,29 @@ mod tests {
         let mut promo = promo;
         promo.play(promo.move_from_uci("a7a8q").unwrap());
         assert_eq!(promo.sans(), ["a8=Q+"]);
+    }
+    #[test]
+    fn castling_is_the_king_moving_two_squares() {
+        let role_at = |game: &Game, sq| game.current().board().piece_at(sq).map(|piece| piece.role);
+        let mut game = game_from_uci(&["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "g8f6"]);
+        assert!(game.moves_between(Square::E1, Square::H1).is_empty());
+        let kingside = game.moves_between(Square::E1, Square::G1);
+        assert_eq!(kingside.len(), 1);
+        game.play(kingside[0]);
+        assert_eq!(game.sans()[6], "O-O");
+        assert_eq!(role_at(&game, Square::G1), Some(Role::King));
+        assert_eq!(role_at(&game, Square::F1), Some(Role::Rook));
+        assert_eq!(role_at(&game, Square::H1), None);
+        let mut game = game_from_uci(&[
+            "d2d4", "d7d5", "b1c3", "b8c6", "c1f4", "c8f5", "d1d2", "d8d7",
+        ]);
+        assert!(game.moves_between(Square::E1, Square::A1).is_empty());
+        let queenside = game.moves_between(Square::E1, Square::C1);
+        assert_eq!(queenside.len(), 1);
+        game.play(queenside[0]);
+        assert_eq!(game.sans()[8], "O-O-O");
+        assert_eq!(role_at(&game, Square::C1), Some(Role::King));
+        assert_eq!(role_at(&game, Square::D1), Some(Role::Rook));
     }
     #[test]
     fn fools_mate_is_checkmate() {

@@ -1,5 +1,5 @@
 use crate::board_view::{self, BoardColors, BoardView, Theme};
-use crate::game::{Eval, Game};
+use crate::game::{landing, Eval, Game};
 use crate::pieces::PieceSet;
 use crate::uci::{Engine, EngineEvent, EngineSettings, SearchInfo};
 use egui::Rect;
@@ -351,7 +351,7 @@ impl App {
     fn try_move(&mut self, from: Square, to: Square, legal: &MoveList) -> bool {
         let mut candidates = legal
             .iter()
-            .filter(|mv| mv.from() == Some(from) && mv.to() == to);
+            .filter(|mv| mv.from() == Some(from) && landing(mv) == to);
         let Some(first) = candidates.next().copied() else {
             return false;
         };
