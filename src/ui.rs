@@ -1,0 +1,747 @@
+use crate::app::{App, EngineState, Language, SearchKind, Side, MAX_ELO, MIN_ELO};
+use crate::board_view::{self, BoardDraw, Theme, COORDINATE_SPACE, MARGIN};
+use crate::game::{Eval, GameResult};
+use eframe::egui;
+use egui::{
+    pos2, vec2, Align, Align2, Color32, CornerRadius, Id, Label, Layout, Margin, Order, Pos2, Rect,
+    RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
+};
+use shakmaty::{san::SanPlus, uci::UciMove, Color, Move, Piece, Position};
+use std::time::{Duration, Instant};
+const BG: Color32 = Color32::from_rgb(0xF4, 0xF1, 0xEA);
+const CARD: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
+const CARD_BORDER: Color32 = Color32::from_rgb(0xE2, 0xDC, 0xD0);
+const TEXT: Color32 = Color32::from_rgb(0x2B, 0x27, 0x22);
+const TEXT_DIM: Color32 = Color32::from_rgb(0x7B, 0x74, 0x69);
+const ACCENT: Color32 = Color32::from_rgb(0x1F, 0x6F, 0xEB);
+const GOOD: Color32 = Color32::from_rgb(0x27, 0x7A, 0x4B);
+const BAD: Color32 = Color32::from_rgb(0xD0, 0x3A, 0x2C);
+const SIDE_PANEL_WIDTH: f32 = 350.0;
+const SLIDER_SIZE: Vec2 = vec2(150.0, 22.0);
+const RAIL: f32 = 8.0;
+const TRACK_BORDER: Color32 = Color32::from_rgb(0xC9, 0xC2, 0xB4);
+const CONFIRM_WINDOW: Duration = Duration::from_secs(3);
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_engine();
+        let waiting = self.is_searching()
+            || matches!(self.engine_state, EngineState::Starting)
+            || self.message.is_some();
+        if waiting {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
+        let header = egui::Frame::default()
+            .fill(BG)
+            .inner_margin(Margin::symmetric(20, 10));
+        let side = egui::Frame::default()
+            .fill(BG)
+            .inner_margin(Margin::symmetric(12, 10));
+        let center = egui::Frame::default()
+            .fill(BG)
+            .inner_margin(Margin::same(8));
+        egui::TopBottomPanel::top("rustfish-header")
+            .frame(header)
+            .show(ctx, |ui| self.header(ui));
+        egui::SidePanel::right("rustfish-side")
+            .resizable(false)
+            .exact_width(SIDE_PANEL_WIDTH)
+            .frame(side)
+            .show(ctx, |ui| self.side_panel(ui));
+        let board = egui::CentralPanel::default()
+            .frame(center)
+            .show(ctx, |ui| self.board_area(ui))
+            .inner;
+        self.promotion_dialog(ctx);
+        self.result_banner(ctx, board);
+    }
+}
+impl App {
+    fn header(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("RustFish").strong().size(22.0).color(TEXT));
+            ui.label(RichText::new(self.tr("Stockfish 图形界面", "Stockfish GUI")).color(TEXT_DIM));
+        });
+        if self
+            .message
+            .as_ref()
+            .is_some_and(|(_, shown_at)| shown_at.elapsed() > Duration::from_secs(4))
+        {
+            self.message = None;
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let (text, color) = self.status();
+            ui.label(RichText::new(text).strong().color(color));
+            if let Some((message, _)) = &self.message {
+                ui.label(RichText::new(message).color(ACCENT));
+            }
+        });
+    }
+    fn status(&self) -> (String, Color32) {
+        if let Some(result) = self.game.result() {
+            let text = match result {
+                GameResult::Checkmate { winner } => {
+                    format!(
+                        "{}{}",
+                        self.side_name(winner),
+                        self.tr("获胜 · 将死", " wins by checkmate")
+                    )
+                }
+                GameResult::Stalemate => self.tr("和棋 · 逼和", "Draw · Stalemate").to_owned(),
+                GameResult::InsufficientMaterial => self
+                    .tr("和棋 · 子力不足", "Draw · Insufficient material")
+                    .to_owned(),
+                GameResult::FiftyMoves => self
+                    .tr("和棋 · 五十步规则", "Draw · Fifty-move rule")
+                    .to_owned(),
+                GameResult::ThreefoldRepetition => self
+                    .tr("和棋 · 三次重复局面", "Draw · Threefold repetition")
+                    .to_owned(),
+            };
+            return (text, TEXT);
+        }
+        let side = self.side_name(self.game.turn());
+        if self.game.current().is_check() {
+            (format!("{side}{}", self.tr("被将军", " is in check")), BAD)
+        } else {
+            (format!("{}{side}", self.tr("轮到：", "Turn: ")), TEXT)
+        }
+    }
+    fn side_name(&self, color: Color) -> String {
+        let name = if color == Color::White {
+            self.tr("白方", "White")
+        } else {
+            self.tr("黑方", "Black")
+        };
+        name.to_owned()
+    }
+    fn side_panel(&mut self, ui: &mut Ui) {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false; 2])
+            .show(ui, |ui| {
+                self.engine_card(ui);
+                ui.add_space(4.0);
+                self.settings_card(ui);
+                ui.add_space(4.0);
+                self.moves_card(ui);
+            });
+    }
+    fn search_state(&self) -> (&'static str, Color32) {
+        match self.active_kind() {
+            Some(SearchKind::Play) => (self.tr("思考中…", "Thinking…"), GOOD),
+            Some(SearchKind::Analyse) => (self.tr("分析中…", "Analysing…"), ACCENT),
+            None => (self.tr("空闲", "Idle"), TEXT_DIM),
+        }
+    }
+    fn engine_card(&mut self, ui: &mut Ui) {
+        let failure = match &self.engine_state {
+            EngineState::Failed { reason } => Some(reason.clone()),
+            _ => None,
+        };
+        card(ui, self.tr("引擎", "Engine"), |ui| {
+            if let Some(reason) = failure {
+                ui.label(
+                    RichText::new(self.tr("引擎没有启动", "Engine is not running"))
+                        .strong()
+                        .color(BAD),
+                );
+                ui.add(Label::new(RichText::new(reason).color(TEXT_DIM)).wrap());
+                if ui.button(self.tr("重试", "Retry")).clicked() {
+                    self.retry_engine();
+                }
+                return;
+            }
+            let name = match &self.engine_state {
+                EngineState::Ready { name } => name.clone(),
+                EngineState::Starting => self.tr("连接中…", "Connecting…").to_owned(),
+                EngineState::Failed { .. } => unreachable!("handled above"),
+            };
+            let (state_text, dot) = self.search_state();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("●").color(dot));
+                ui.label(RichText::new(name).strong());
+                ui.label(RichText::new(state_text).color(TEXT_DIM));
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| match self.current_eval() {
+                Some(eval) => {
+                    let (score, description, color) = self.describe_eval(eval);
+                    ui.label(
+                        RichText::new(score)
+                            .monospace()
+                            .size(30.0)
+                            .strong()
+                            .color(color),
+                    );
+                    ui.vertical(|ui| {
+                        ui.add_space(8.0);
+                        ui.label(RichText::new(description).color(TEXT_DIM));
+                    });
+                }
+                None => {
+                    ui.label(
+                        RichText::new(self.tr("暂无评估", "No evaluation yet")).color(TEXT_DIM),
+                    );
+                }
+            });
+            if let Some(info) = self.live_info() {
+                ui.add_space(4.0);
+                egui::Grid::new("rustfish-engine-stats")
+                    .num_columns(4)
+                    .spacing([6.0, 3.0])
+                    .show(ui, |ui| {
+                        stat(
+                            ui,
+                            self.tr("深度", "Depth"),
+                            format!("{} ({})", info.depth, info.seldepth),
+                        );
+                        stat(
+                            ui,
+                            self.tr("用时", "Time"),
+                            format!("{:.2} s", info.time_ms as f32 / 1000.0),
+                        );
+                        stat(ui, self.tr("节点", "Nodes"), thousands(info.nodes));
+                        stat(
+                            ui,
+                            self.tr("速度", "Speed"),
+                            speed_text(info.nps, self.tr(" 节点/秒", " nodes/s")),
+                        );
+                    });
+                ui.add_space(6.0);
+                ui.label(RichText::new(self.tr("建议走法", "Suggested line")).color(TEXT_DIM));
+                let shown = info.pv.len().min(8);
+                let pv = self.pv_san(&info.pv[..shown]);
+                ui.add(Label::new(RichText::new(pv).monospace().size(13.5)).wrap());
+            } else if !self.settings.hints && self.human_turn() {
+                ui.label(
+                    RichText::new(self.tr("引擎提示已关闭", "Engine hints are off"))
+                        .color(TEXT_DIM),
+                );
+            }
+        });
+    }
+    fn settings_card(&mut self, ui: &mut Ui) {
+        card(ui, self.tr("对局设置", "Settings"), |ui| {
+            ui.horizontal(|ui| {
+                ui.add(Label::new(
+                    RichText::new(self.tr("语言", "Language")).color(TEXT_DIM),
+                ));
+                let current = self.settings.language;
+                let mut chosen = current;
+                egui::ComboBox::from_id_salt("rustfish-language")
+                    .selected_text(current.name())
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut chosen,
+                            Language::English,
+                            Language::English.name(),
+                        );
+                        ui.selectable_value(
+                            &mut chosen,
+                            Language::Chinese,
+                            Language::Chinese.name(),
+                        );
+                    });
+                if chosen != current {
+                    self.set_language(chosen);
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.add(Label::new(
+                    RichText::new(self.tr("我执", "Play as")).color(TEXT_DIM),
+                ));
+                let current = self.settings.side;
+                let name = |side: Side| self.tr(side.name(), side.name_en());
+                let mut chosen = current;
+                egui::ComboBox::from_id_salt("rustfish-side")
+                    .selected_text(name(current))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut chosen, Side::White, name(Side::White));
+                        ui.selectable_value(&mut chosen, Side::Black, name(Side::Black));
+                        ui.selectable_value(&mut chosen, Side::Both, name(Side::Both));
+                    });
+                if chosen != current {
+                    self.choose_side(chosen);
+                }
+            });
+            let strength_label = self.tr("棋力", "Strength").to_owned();
+            let mut elo = self.settings.elo;
+            let moved = ui
+                .horizontal(|ui| {
+                    ui.add(Label::new(RichText::new(strength_label).color(TEXT_DIM)));
+                    let slider = egui::Slider::new(&mut elo, MIN_ELO..=MAX_ELO)
+                        .step_by(10.0)
+                        .show_value(false);
+                    let moved = bordered_slider(ui, slider).changed();
+                    let text = if elo >= MAX_ELO {
+                        self.tr("不限制", "No limit").to_owned()
+                    } else {
+                        format!("{}{elo}", self.tr("等级分 ", "Elo "))
+                    };
+                    ui.add(Label::new(RichText::new(text).color(TEXT_DIM)));
+                    moved
+                })
+                .inner;
+            if moved {
+                self.settings.elo = elo;
+                self.settings_changed();
+            }
+            if elo >= MAX_ELO {
+                ui.label(
+                    RichText::new(self.tr(
+                        "引擎火力全开，远超人类顶尖水平。",
+                        "Full strength, far beyond any human.",
+                    ))
+                    .small()
+                    .color(TEXT_DIM),
+                );
+            }
+            let time_label = self.tr("每步思考", "Think time").to_owned();
+            let mut seconds = self.settings.move_time_ms as f32 / 1000.0;
+            let moved = ui
+                .horizontal(|ui| {
+                    ui.add(Label::new(RichText::new(time_label).color(TEXT_DIM)));
+                    let slider = egui::Slider::new(&mut seconds, 0.1..=5.0)
+                        .logarithmic(true)
+                        .show_value(false);
+                    let moved = bordered_slider(ui, slider).changed();
+                    let text = format!("{seconds:.1}{}", self.tr(" 秒", " s"));
+                    ui.add(Label::new(RichText::new(text).color(TEXT_DIM)));
+                    moved
+                })
+                .inner;
+            if moved {
+                self.settings.move_time_ms = (seconds * 1000.0).round() as u64;
+                self.settings_changed();
+            }
+            let hints = self.tr(
+                "显示引擎提示（评估和建议着法）",
+                "Show engine hints (evaluation and best move)",
+            );
+            if ui.checkbox(&mut self.settings.hints, hints).changed() {
+                self.settings_changed();
+            }
+            let current = self.settings.theme;
+            let mut chosen = current;
+            ui.horizontal(|ui| {
+                ui.add(Label::new(
+                    RichText::new(self.tr("棋盘配色", "Board")).color(TEXT_DIM),
+                ));
+                egui::ComboBox::from_id_salt("rustfish-theme")
+                    .selected_text(self.tr(current.name(), current.name_en()))
+                    .show_ui(ui, |ui| {
+                        for theme in Theme::ALL {
+                            ui.selectable_value(
+                                &mut chosen,
+                                theme,
+                                self.tr(theme.name(), theme.name_en()),
+                            );
+                        }
+                    });
+            });
+            self.settings.theme = chosen;
+            ui.horizontal(|ui| {
+                ui.add(Label::new(RichText::new(self.tr("棋子", "Pieces")).color(TEXT_DIM)));
+                ui.add(
+                    Label::new(RichText::new(self.tr("内置经典棋子", "Classic (built-in)")).color(TEXT))
+                        .sense(Sense::hover()),
+                )
+                .on_hover_text(self.tr(
+                    "想换成别的样式：在程序所在目录新建 pieces 文件夹，放入 12 张图（wK、wQ、wR、wB、wN、wP、bK、bQ、bR、bB、bN、bP，svg 或 png），然后重新打开程序。",
+                    "To use your own: put 12 images (wK, wQ, wR, wB, wN, wP, bK, bQ, bR, bB, bN, bP; svg or png) in a pieces folder next to the exe and restart.",
+                ));
+            });
+        });
+    }
+    fn moves_card(&mut self, ui: &mut Ui) {
+        let result = self.game.result().map_or("*", |result| result.pgn_result());
+        let pgn = self.game.pgn(result);
+        let current_fen = self.game.fen();
+        let needs_confirm = self.game.ply() > 0 && self.game.result().is_none();
+        card(ui, self.tr("对局与棋谱", "Game"), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let confirmed_recently = self
+                    .confirm_new_game
+                    .is_some_and(|clicked_at| clicked_at.elapsed() < CONFIRM_WINDOW);
+                let label = if confirmed_recently {
+                    self.tr("确定放弃当前对局？", "Abandon this game?")
+                } else {
+                    self.tr("新对局", "New game")
+                };
+                if ui.add(primary_button(label)).clicked() {
+                    if confirmed_recently || !needs_confirm {
+                        self.new_game();
+                    } else {
+                        self.confirm_new_game = Some(Instant::now());
+                    }
+                }
+                if ui
+                    .add_enabled(self.can_undo(), egui::Button::new(self.tr("悔棋", "Undo")))
+                    .clicked()
+                {
+                    self.undo();
+                }
+                if ui.button(self.tr("翻转棋盘", "Flip board")).clicked() {
+                    self.settings.flipped = !self.settings.flipped;
+                }
+                if ui.button(self.tr("复制棋谱", "Copy PGN")).clicked() {
+                    ui.ctx().copy_text(pgn.clone());
+                    self.notify(self.tr("棋谱已复制", "PGN copied to clipboard"));
+                }
+                if ui.button(self.tr("复制 FEN", "Copy FEN")).clicked() {
+                    ui.ctx().copy_text(current_fen.clone());
+                    self.notify(self.tr("FEN 已复制", "FEN copied to clipboard"));
+                }
+            });
+            ui.add_space(2.0);
+            egui::ScrollArea::vertical()
+                .max_height(90.0)
+                .auto_shrink([false, true])
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    ui.add(
+                        Label::new(RichText::new(pgn).monospace().size(13.5).color(TEXT)).wrap(),
+                    );
+                });
+            let fen_hint = self.tr("粘贴 FEN 载入局面", "Paste a FEN to load");
+            ui.horizontal(|ui| {
+                let load_label = self.tr("载入", "Load").to_owned();
+                let button_width = 60.0;
+                let field_width =
+                    (ui.available_width() - button_width - ui.spacing().item_spacing.x).max(80.0);
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut self.fen_input)
+                        .desired_width(field_width)
+                        .font(egui::TextStyle::Small)
+                        .hint_text(fen_hint),
+                );
+                if response.changed() {
+                    self.fen_dirty = true;
+                }
+                if !self.fen_dirty && self.fen_input != current_fen {
+                    self.fen_input = current_fen.clone();
+                }
+                if ui
+                    .add_sized([button_width, 20.0], egui::Button::new(load_label))
+                    .clicked()
+                {
+                    let fen = std::mem::take(&mut self.fen_input);
+                    self.fen_dirty = false;
+                    self.load_fen(&fen);
+                }
+            });
+        });
+    }
+    fn board_area(&mut self, ui: &mut Ui) -> Rect {
+        let available = ui.available_size();
+        let bar_width = 18.0;
+        let gap = 18.0;
+        let pad = COORDINATE_SPACE + MARGIN;
+        let side = (available.x - bar_width - gap - pad - MARGIN)
+            .min(available.y - pad - MARGIN)
+            .max(200.0);
+        let (area, _) = ui.allocate_exact_size(available, Sense::hover());
+        let total_width = bar_width + gap + pad + side + MARGIN;
+        let total_height = pad + side + MARGIN;
+        let left = area.left() + ((area.width() - total_width) / 2.0).max(0.0);
+        let top = area.top() + ((area.height() - total_height) / 2.0).max(0.0);
+        let bar = Rect::from_min_size(pos2(left, top), vec2(bar_width, side));
+        let board = Rect::from_min_size(pos2(left + bar_width + gap + pad, top), vec2(side, side));
+        self.draw_eval_bar(ui, bar);
+        let legal = self.game.legal_moves();
+        let draw = BoardDraw {
+            pos: self.game.current(),
+            legal: &legal,
+            flipped: self.settings.flipped,
+            last_move: self.game.last_move(),
+            highlight: self.suggested_move(),
+        };
+        let ghost = self.dragged_piece();
+        board_view::draw(ui, board, &draw, &self.board, &self.pieces, &self.colors());
+        if let Some((pos, piece)) = ghost {
+            board_view::draw_dragged(ui, board, pos, piece, &self.pieces);
+        }
+        self.handle_board_input(ui.ctx(), board, &legal);
+        board
+    }
+    fn draw_eval_bar(&self, ui: &Ui, bar: Rect) {
+        let painter = ui.painter_at(bar.expand(2.0));
+        let target = self.current_eval().map_or(0.5, white_share);
+        let white_share_now =
+            ui.ctx()
+                .animate_value_with_time(Id::new("rustfish-eval-bar"), target, 0.25);
+        painter.rect_filled(bar, 9, Color32::from_rgb(0x2B, 0x27, 0x22));
+        let white_height = (bar.height() * white_share_now).clamp(3.0, bar.height());
+        let white = Rect::from_min_max(bar.min, pos2(bar.right(), bar.top() + white_height));
+        painter.rect_filled(
+            white,
+            CornerRadius {
+                nw: 9,
+                ne: 9,
+                sw: 0,
+                se: 0,
+            },
+            Color32::from_rgb(0xFF, 0xFF, 0xFF),
+        );
+        painter.rect_stroke(
+            bar,
+            9,
+            Stroke::new(1.0f32, Color32::from_rgb(0x5A, 0x53, 0x48)),
+            StrokeKind::Inside,
+        );
+    }
+    fn suggested_move(&self) -> Option<Move> {
+        let info = self.live_info()?;
+        self.game.move_from_uci(info.pv.first()?)
+    }
+    fn dragged_piece(&self) -> Option<(Pos2, Piece)> {
+        if !self.human_turn() {
+            return None;
+        }
+        let piece = self.game.current().board().piece_at(self.board.drag?)?;
+        Some((self.board.drag_pos?, piece))
+    }
+    fn result_banner(&mut self, ctx: &egui::Context, board: Rect) {
+        let Some(result) = self.game.result() else {
+            return;
+        };
+        let (title, detail) = match result {
+            GameResult::Checkmate { winner } => (
+                format!("{}{}", self.side_name(winner), self.tr("获胜", " wins")),
+                self.tr("将死", "Checkmate").to_owned(),
+            ),
+            GameResult::Stalemate => (
+                self.tr("和棋", "Draw").to_owned(),
+                self.tr("逼和：对方无棋可走", "Stalemate").to_owned(),
+            ),
+            GameResult::InsufficientMaterial => (
+                self.tr("和棋", "Draw").to_owned(),
+                self.tr("双方子力不足", "Insufficient material").to_owned(),
+            ),
+            GameResult::FiftyMoves => (
+                self.tr("和棋", "Draw").to_owned(),
+                self.tr("五十步内没有吃子或动兵", "Fifty-move rule")
+                    .to_owned(),
+            ),
+            GameResult::ThreefoldRepetition => (
+                self.tr("和棋", "Draw").to_owned(),
+                self.tr("同一局面出现了三次", "Threefold repetition")
+                    .to_owned(),
+            ),
+        };
+        let center = Pos2::new(board.center().x, board.top() + board.height() * 0.42);
+        egui::Area::new(Id::new("rustfish-result"))
+            .order(Order::Middle)
+            .fixed_pos(center)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .interactable(true)
+            .show(ctx, |ui| {
+                egui::Frame::default()
+                    .fill(CARD)
+                    .stroke(Stroke::new(1.0f32, CARD_BORDER))
+                    .corner_radius(12)
+                    .inner_margin(Margin::symmetric(28, 18))
+                    .show(ui, |ui| {
+                        ui.set_max_width(board.width() * 0.8);
+                        ui.vertical_centered(|ui| {
+                            ui.label(RichText::new(title).size(26.0).strong().color(TEXT));
+                            ui.add_space(2.0);
+                            ui.label(RichText::new(detail).color(TEXT_DIM));
+                            ui.add_space(10.0);
+                            if ui
+                                .add(primary_button(self.tr("再来一局", "Play again")))
+                                .clicked()
+                            {
+                                self.new_game();
+                            }
+                        });
+                    });
+            });
+    }
+    fn promotion_dialog(&mut self, ctx: &egui::Context) {
+        let Some((from, to)) = self.board.pending_promotion else {
+            return;
+        };
+        let choices = self.game.moves_between(from, to);
+        let mut chosen = None;
+        let modal = egui::Modal::new(Id::new("rustfish-promotion")).show(ctx, |ui| {
+            ui.set_min_width(280.0);
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new(self.tr("升变成", "Promote to"))
+                        .size(18.0)
+                        .strong(),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    for mv in &choices {
+                        let Some(role) = mv.promotion() else {
+                            continue;
+                        };
+                        let piece = Piece {
+                            color: self.game.turn(),
+                            role,
+                        };
+                        let button = egui::Button::image(self.pieces.image(piece, 54.0))
+                            .fill(Color32::from_rgb(0xEB, 0xEC, 0xD0))
+                            .min_size(vec2(70.0, 70.0));
+                        if ui.add(button).clicked() {
+                            chosen = Some(*mv);
+                        }
+                    }
+                });
+            });
+        });
+        if let Some(mv) = chosen {
+            self.finish_promotion(mv);
+        } else if modal.should_close() {
+            self.board.pending_promotion = None;
+        }
+    }
+    fn describe_eval(&self, eval: Eval) -> (String, String, Color32) {
+        match eval {
+            Eval::Pawns(pawns) => {
+                let description = if pawns.abs() < 0.5 {
+                    self.tr("局面均衡", "Balanced")
+                } else if pawns > 0.0 {
+                    self.tr("白方占优", "White is better")
+                } else {
+                    self.tr("黑方占优", "Black is better")
+                };
+                (format!("{pawns:+.2}"), description.to_owned(), TEXT)
+            }
+            Eval::Mate(moves) => {
+                let (score, description) = if moves > 0 {
+                    (
+                        format!("M{moves}"),
+                        self.tr("白方即将将死对方", "White is mating"),
+                    )
+                } else {
+                    (
+                        format!("-M{}", -moves),
+                        self.tr("黑方即将将死对方", "Black is mating"),
+                    )
+                };
+                (score, description.to_owned(), BAD)
+            }
+        }
+    }
+    fn pv_san(&self, pv: &[String]) -> String {
+        let mut pos = self.game.current().clone();
+        let mut fullmove = pos.fullmoves().get();
+        let mut parts = Vec::new();
+        for uci in pv {
+            let Ok(parsed) = uci.parse::<UciMove>() else {
+                break;
+            };
+            let Ok(mv) = parsed.to_move(&pos) else {
+                break;
+            };
+            if pos.turn() == Color::White {
+                parts.push(format!("{fullmove}. "));
+            } else if parts.is_empty() {
+                parts.push(format!("{fullmove}… "));
+            }
+            parts.push(SanPlus::from_move_and_play_unchecked(&mut pos, mv).to_string());
+            parts.push(" ".to_owned());
+            if pos.turn() == Color::White {
+                fullmove += 1;
+            }
+        }
+        parts.join("")
+    }
+}
+fn card<R>(ui: &mut Ui, title: &str, content: impl FnOnce(&mut Ui) -> R) -> R {
+    egui::Frame::default()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0f32, CARD_BORDER))
+        .corner_radius(10)
+        .inner_margin(Margin::same(14))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(title).strong().size(14.0).color(TEXT_DIM));
+            ui.add_space(6.0);
+            content(ui)
+        })
+        .inner
+}
+fn stat(ui: &mut Ui, name: &str, value: String) {
+    ui.label(RichText::new(name).color(TEXT_DIM));
+    ui.label(RichText::new(value).monospace());
+    ui.end_row();
+}
+fn bordered_slider(ui: &mut Ui, slider: egui::Slider<'_>) -> egui::Response {
+    let (_, rect) = ui.allocate_space(SLIDER_SIZE);
+    let track = Rect::from_center_size(rect.center(), vec2(rect.width() + 2.0, RAIL + 2.0));
+    ui.painter().rect_filled(track, 5, TRACK_BORDER);
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+        ui.visuals_mut().slider_trailing_fill = true;
+        ui.visuals_mut().selection.bg_fill = ACCENT;
+        ui.spacing_mut().slider_width = rect.width();
+        ui.spacing_mut().slider_rail_height = RAIL;
+        ui.spacing_mut().interact_size.y = rect.height();
+        ui.add(slider)
+    })
+    .inner
+}
+fn primary_button(text: &str) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(text).strong().color(Color32::WHITE)).fill(ACCENT)
+}
+fn thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let leading = digits.len() % 3;
+    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index >= leading && index > 0 && (index - leading) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
+}
+fn speed_text(nps: u64, unit: &str) -> String {
+    if nps >= 1_000_000 {
+        format!("{:.2}M{unit}", nps as f32 / 1_000_000.0)
+    } else if nps >= 1_000 {
+        format!("{:.1}k{unit}", nps as f32 / 1_000.0)
+    } else {
+        format!("{nps}{unit}")
+    }
+}
+fn white_share(eval: Eval) -> f32 {
+    match eval {
+        Eval::Pawns(pawns) => (0.5 + pawns / 20.0).clamp(0.03, 0.97),
+        Eval::Mate(moves) => {
+            if moves > 0 {
+                0.99
+            } else {
+                0.01
+            }
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn numbers_are_formatted_for_humans() {
+        assert_eq!(thousands(0), "0");
+        assert_eq!(thousands(999), "999");
+        assert_eq!(thousands(1_000), "1,000");
+        assert_eq!(thousands(1_234_567), "1,234,567");
+        assert_eq!(thousands(1_000_000), "1,000,000");
+        assert_eq!(thousands(12_345), "12,345");
+        assert_eq!(speed_text(999, " nodes/s"), "999 nodes/s");
+        assert_eq!(speed_text(45_600, " nodes/s"), "45.6k nodes/s");
+        assert_eq!(speed_text(2_500_000, " 节点/秒"), "2.50M 节点/秒");
+    }
+    #[test]
+    fn eval_bar_share_follows_the_evaluation() {
+        let near = |pawns| (white_share(Eval::Pawns(pawns)) - 0.5).abs() < 1e-6;
+        assert!(near(0.0));
+        assert!(white_share(Eval::Pawns(4.0)) > white_share(Eval::Pawns(1.0)));
+        assert_eq!(white_share(Eval::Pawns(100.0)), 0.97);
+        assert_eq!(white_share(Eval::Pawns(-100.0)), 0.03);
+        assert_eq!(white_share(Eval::Mate(2)), 0.99);
+        assert_eq!(white_share(Eval::Mate(-5)), 0.01);
+    }
+}

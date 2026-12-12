@@ -1,0 +1,19 @@
+Cburnett chess pieces
+=====================
+
+The SVG files in this folder (wK.svg ... bP.svg) are the "cburnett" chess
+piece set by Colin M.L. Burnett, first published on Wikimedia Commons:
+
+  https://commons.wikimedia.org/wiki/Category:SVG_chess_pieces
+
+They are the default piece set of lichess.org and of Wikipedia's chess
+articles. The copies here were taken from the lila repository:
+
+  https://github.com/lichess-org/lila/tree/master/public/piece/cburnett
+
+License: Creative Commons Attribution-ShareAlike 3.0 Unported (CC BY-SA 3.0)
+  https://creativecommons.org/licenses/by-sa/3.0/
+
+You are free to share and adapt them, including commercially, as long as you
+credit Colin M.L. Burnett and distribute the images (and adaptations of them)
+under the same license.

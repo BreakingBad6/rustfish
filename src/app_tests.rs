@@ -1,0 +1,153 @@
+use super::*;
+use crate::game::GameResult;
+use shakmaty::Role;
+use std::time::{Duration, Instant};
+fn pump_until(app: &mut App, timeout: Duration, done: impl Fn(&App) -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while !done(app) && Instant::now() < deadline {
+        app.poll_engine();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    done(app)
+}
+fn wait_for_idle(app: &mut App) -> bool {
+    pump_until(app, Duration::from_secs(20), |app| !app.is_searching())
+}
+fn app_with_engine() -> App {
+    let engine = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("stockfish")
+        .join("stockfish-windows-x86-64-universal.exe");
+    let mut app = App::new(Some(engine.display().to_string()));
+    assert!(
+        pump_until(&mut app, Duration::from_secs(20), App::is_engine_ready),
+        "the engine did not start: {:?}",
+        app.engine_failure()
+    );
+    app
+}
+#[test]
+fn engine_replies_to_a_human_move() {
+    let mut app = app_with_engine();
+    assert!(wait_for_idle(&mut app));
+    let analysis = app
+        .live_info()
+        .expect("the start position should be analysed");
+    assert!(analysis.depth >= 1 && analysis.cp.is_some());
+    assert_eq!(app.ply(), 0);
+    let legal = app.game.legal_moves();
+    assert!(app.try_move(Square::E2, Square::E4, &legal));
+    assert_eq!(app.game.sans(), ["e4"]);
+    assert!(
+        app.is_searching(),
+        "it is the engine's turn, it should be searching"
+    );
+    assert!(pump_until(&mut app, Duration::from_secs(20), |app| app
+        .ply()
+        >= 2));
+    assert_eq!(app.ply(), 2);
+    assert_eq!(app.game.turn(), Color::White);
+    assert_eq!(app.game.sans()[0], "e4");
+    let legal = app.game.legal_moves();
+    assert!(!app.try_move(Square::E2, Square::E5, &legal));
+    assert!(!app.try_move(Square::A1, Square::A8, &legal));
+    assert!(
+        !app.try_move(Square::E7, Square::E5, &legal),
+        "cannot move for the other side"
+    );
+    assert_eq!(app.ply(), 2);
+    assert!(wait_for_idle(&mut app));
+    let analysis = app
+        .live_info()
+        .expect("the current position should be analysed");
+    assert!(app.current_eval().is_some());
+    assert!(app.game.move_from_uci(&analysis.pv[0]).is_some());
+    app.quit_engine();
+}
+#[test]
+fn undo_side_switch_and_new_game() {
+    let mut app = app_with_engine();
+    let legal = app.game.legal_moves();
+    assert!(app.try_move(Square::E2, Square::E4, &legal));
+    assert!(pump_until(&mut app, Duration::from_secs(20), |app| app
+        .ply()
+        >= 2));
+    app.undo();
+    assert_eq!(app.ply(), 0);
+    assert!(!app.can_undo(), "back at the start, nothing left to undo");
+    assert!(wait_for_idle(&mut app));
+    app.choose_side(Side::Black);
+    assert!(app.settings.flipped, "playing black should flip the board");
+    assert!(pump_until(&mut app, Duration::from_secs(20), |app| app
+        .ply()
+        == 1));
+    assert_eq!(app.game.turn(), Color::Black);
+    assert!(
+        !app.can_undo(),
+        "undoing the engine's first move is pointless"
+    );
+    app.new_game();
+    assert_eq!(app.ply(), 0);
+    assert!(pump_until(&mut app, Duration::from_secs(20), |app| app
+        .ply()
+        == 1));
+    assert_eq!(app.game.sans().len(), 1);
+    app.quit_engine();
+}
+#[test]
+fn promotion_game_over_and_hints_off() {
+    let mut app = app_with_engine();
+    app.settings.hints = false;
+    app.settings_changed();
+    assert!(wait_for_idle(&mut app));
+    assert!(!app.is_searching());
+    assert!(app.live_info().is_none(), "no analysis when hints are off");
+    app.load_fen("7k/P7/8/8/8/8/8/K7 w - - 0 1");
+    let legal = app.game.legal_moves();
+    assert!(app.try_move(Square::A7, Square::A8, &legal));
+    assert_eq!(app.board.pending_promotion, Some((Square::A7, Square::A8)));
+    assert_eq!(
+        app.ply(),
+        0,
+        "nothing is played until the promotion piece is chosen"
+    );
+    let queen = app
+        .game
+        .moves_between(Square::A7, Square::A8)
+        .into_iter()
+        .find(|mv| mv.promotion() == Some(Role::Queen))
+        .expect("promoting to a queen should be possible");
+    app.finish_promotion(queen);
+    assert_eq!(app.ply(), 1);
+    assert_eq!(app.game.sans(), ["a8=Q+"]);
+    assert!(app.board.pending_promotion.is_none());
+    app.load_fen("rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR w KQkq - 1 3");
+    assert_eq!(
+        app.game.result(),
+        Some(GameResult::Checkmate {
+            winner: Color::Black
+        })
+    );
+    assert_eq!(
+        app.game.result().map(|result| result.pgn_result()),
+        Some("0-1")
+    );
+    let before = app.game.fen();
+    app.load_fen("this is not a fen");
+    assert_eq!(app.game.fen(), before);
+    assert!(app.message.is_some());
+    assert!(
+        wait_for_idle(&mut app),
+        "the game is over, the engine should not search"
+    );
+    app.quit_engine();
+}
+#[test]
+fn a_missing_engine_is_reported() {
+    let mut app = App::new(Some("Z:/no/such/stockfish.exe".to_owned()));
+    let failure = app
+        .engine_failure()
+        .expect("a bad engine path should be reported");
+    assert!(failure.contains("Z:/no/such/stockfish.exe"), "{failure}");
+    assert!(!app.is_engine_ready());
+    app.quit_engine();
+}
