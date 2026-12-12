@@ -1,12 +1,14 @@
 use crate::app::{App, EngineState, Language, SearchKind, Side, MAX_ELO, MIN_ELO};
-use crate::board_view::{self, BoardDraw, Theme, COORDINATE_SPACE, MARGIN};
+use crate::board_view::{self, BoardDraw, Theme, COORDINATE_SPACE, MARGIN, PALETTE, PALETTE_SIZE};
 use crate::game::{Eval, GameResult};
 use eframe::egui;
 use egui::{
     pos2, vec2, Align, Align2, Color32, CornerRadius, Id, Label, Layout, Margin, Order, Pos2, Rect,
     RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
-use shakmaty::{san::SanPlus, uci::UciMove, Color, Move, Piece, Position};
+use shakmaty::{
+    san::SanPlus, uci::UciMove, Board, Color, Move, MoveList, Piece, Position, PositionErrorKinds,
+};
 use std::time::{Duration, Instant};
 const BG: Color32 = Color32::from_rgb(0xF4, 0xF1, 0xEA);
 const CARD: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
@@ -77,6 +79,9 @@ impl App {
         });
     }
     fn status(&self) -> (String, Color32) {
+        if self.draft.is_some() {
+            return (self.tr("摆局面", "Setting up a position").to_owned(), TEXT);
+        }
         if let Some(result) = self.game.result() {
             let text = match result {
                 GameResult::Checkmate { winner } => {
@@ -120,10 +125,89 @@ impl App {
             .show(ui, |ui| {
                 self.engine_card(ui);
                 ui.add_space(4.0);
+                if self.draft.is_some() {
+                    self.setup_card(ui);
+                    ui.add_space(4.0);
+                }
                 self.settings_card(ui);
                 ui.add_space(4.0);
-                self.moves_card(ui);
+                if self.draft.is_none() {
+                    self.moves_card(ui);
+                }
             });
+    }
+    fn setup_card(&mut self, ui: &mut Ui) {
+        card(ui, self.tr("摆局面", "Set up position"), |ui| {
+            ui.add(Label::new(RichText::new(self.tr(
+                "左键拖动棋子，右键删除，或把左边的棋子拖进棋盘。摆好后点「完成」，引擎开始分析。",
+                "Drag pieces with the left button, right-click to remove one, or drag pieces in from the left. Click Done and the engine starts analysing.",
+            ))
+            .color(TEXT_DIM))
+            .wrap());
+            ui.add_space(6.0);
+            let mut turn = self.draft.as_ref().unwrap().turn;
+            ui.horizontal(|ui| {
+                ui.add(Label::new(
+                    RichText::new(self.tr("轮到", "To move")).color(TEXT_DIM),
+                ));
+                egui::ComboBox::from_id_salt("rustfish-draft-turn")
+                    .selected_text(self.side_name(turn))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut turn, Color::White, self.side_name(Color::White));
+                        ui.selectable_value(&mut turn, Color::Black, self.side_name(Color::Black));
+                    });
+            });
+            self.draft.as_mut().unwrap().turn = turn;
+            if let Some(error) = self.draft_error {
+                ui.add(Label::new(RichText::new(self.setup_error_text(error)).color(BAD)).wrap());
+            }
+            ui.horizontal(|ui| {
+                if ui.add(primary_button(self.tr("完成", "Done"))).clicked() {
+                    self.finish_setup();
+                }
+                if ui.button(self.tr("初始局面", "Start position")).clicked() {
+                    self.show_draft(Board::default(), Color::White);
+                }
+                if ui.button(self.tr("取消", "Cancel")).clicked() {
+                    self.cancel_setup();
+                }
+            });
+        });
+    }
+    fn setup_error_text(&self, error: PositionErrorKinds) -> &'static str {
+        for (kind, text) in [
+            (
+                PositionErrorKinds::EMPTY_BOARD,
+                self.tr("棋盘是空的", "The board is empty"),
+            ),
+            (
+                PositionErrorKinds::MISSING_KING | PositionErrorKinds::TOO_MANY_KINGS,
+                self.tr(
+                    "每一方都要有且只有一个王",
+                    "Each side needs exactly one king",
+                ),
+            ),
+            (
+                PositionErrorKinds::PAWNS_ON_BACKRANK,
+                self.tr("兵不能放在底线", "Pawns cannot stand on the back rank"),
+            ),
+            (
+                PositionErrorKinds::TOO_MUCH_MATERIAL,
+                self.tr(
+                    "有一方子力太多，正常对局摆不出来（想加子先删掉一个兵）",
+                    "One side has more pieces than a real game can reach (remove a pawn before adding a piece)",
+                ),
+            ),
+            (
+                PositionErrorKinds::OPPOSITE_CHECK,
+                self.tr("不走棋的一方不能被将军", "The side not to move is in check"),
+            ),
+        ] {
+            if error.intersects(kind) {
+                return text;
+            }
+        }
+        self.tr("这个局面不合法", "This position is illegal")
     }
     fn search_state(&self) -> (&'static str, Color32) {
         match self.active_kind() {
@@ -383,6 +467,9 @@ impl App {
                 if ui.button(self.tr("翻转棋盘", "Flip board")).clicked() {
                     self.settings.flipped = !self.settings.flipped;
                 }
+                if ui.button(self.tr("摆局面", "Set up position")).clicked() {
+                    self.enter_setup();
+                }
                 if ui.button(self.tr("复制棋谱", "Copy PGN")).clicked() {
                     ui.ctx().copy_text(pgn.clone());
                     self.notify(self.tr("棋谱已复制", "PGN copied to clipboard"));
@@ -436,32 +523,91 @@ impl App {
         let bar_width = 18.0;
         let gap = 18.0;
         let pad = COORDINATE_SPACE + MARGIN;
-        let side = (available.x - bar_width - gap - pad - MARGIN)
+        let setting_up = self.draft.is_some();
+        let palette_width = if setting_up {
+            PALETTE_SIZE.x + gap
+        } else {
+            0.0
+        };
+        let side = (available.x - bar_width - gap - palette_width - pad - MARGIN)
             .min(available.y - pad - MARGIN)
             .max(200.0);
         let (area, _) = ui.allocate_exact_size(available, Sense::hover());
-        let total_width = bar_width + gap + pad + side + MARGIN;
+        let total_width = bar_width + gap + palette_width + pad + side + MARGIN;
         let total_height = pad + side + MARGIN;
         let left = area.left() + ((area.width() - total_width) / 2.0).max(0.0);
         let top = area.top() + ((area.height() - total_height) / 2.0).max(0.0);
         let bar = Rect::from_min_size(pos2(left, top), vec2(bar_width, side));
-        let board = Rect::from_min_size(pos2(left + bar_width + gap + pad, top), vec2(side, side));
+        let palette = Rect::from_min_size(
+            pos2(left + bar_width + gap, top + (side - PALETTE_SIZE.y) / 2.0),
+            PALETTE_SIZE,
+        );
+        let board_left = if setting_up {
+            palette.right() + gap
+        } else {
+            left + bar_width + gap
+        };
+        let board = Rect::from_min_size(pos2(board_left + pad, top), vec2(side, side));
         self.draw_eval_bar(ui, bar);
-        let legal = self.game.legal_moves();
-        let draw = BoardDraw {
-            pos: self.game.current(),
-            legal: &legal,
-            flipped: self.settings.flipped,
-            last_move: self.game.last_move(),
-            highlight: self.suggested_move(),
+        if setting_up {
+            self.draw_palette(ui, palette);
+        }
+        let played = if setting_up {
+            MoveList::new()
+        } else {
+            self.game.legal_moves()
+        };
+        let pos = self.game.current();
+        let flipped = self.settings.flipped;
+        let draw = match &self.draft {
+            Some(draft) => BoardDraw {
+                board: &draft.board,
+                legal: &played,
+                flipped,
+                last_move: None,
+                highlight: None,
+                check: None,
+            },
+            None => BoardDraw {
+                board: pos.board(),
+                legal: &played,
+                flipped,
+                last_move: self.game.last_move(),
+                highlight: self.suggested_move(),
+                check: if pos.is_check() {
+                    pos.board().king_of(pos.turn())
+                } else {
+                    None
+                },
+            },
         };
         let ghost = self.dragged_piece();
         board_view::draw(ui, board, &draw, &self.board, &self.pieces, &self.colors());
         if let Some((pos, piece)) = ghost {
             board_view::draw_dragged(ui, board, pos, piece, &self.pieces);
         }
-        self.handle_board_input(ui.ctx(), board, &legal);
+        if setting_up {
+            self.handle_setup_input(ui.ctx(), board, palette);
+        } else {
+            self.handle_board_input(ui.ctx(), board, &played);
+        }
         board
+    }
+    fn draw_palette(&self, ui: &Ui, palette: Rect) {
+        let painter = ui.painter_at(palette.expand(2.0));
+        painter.rect(
+            palette,
+            8,
+            CARD,
+            Stroke::new(1.0f32, CARD_BORDER),
+            StrokeKind::Inside,
+        );
+        for (index, piece) in PALETTE.iter().enumerate() {
+            if self.palette_drag != Some(*piece) {
+                let cell = board_view::palette_cell(palette, index).shrink(6.0);
+                self.pieces.paint_at(ui.ctx(), &painter, cell, *piece);
+            }
+        }
     }
     fn draw_eval_bar(&self, ui: &Ui, bar: Rect) {
         let painter = ui.painter_at(bar.expand(2.0));
@@ -494,13 +640,21 @@ impl App {
         self.game.move_from_uci(info.pv.first()?)
     }
     fn dragged_piece(&self) -> Option<(Pos2, Piece)> {
-        if !self.human_turn() {
-            return None;
-        }
-        let piece = self.game.current().board().piece_at(self.board.drag?)?;
+        let piece = if let Some(piece) = self.palette_drag {
+            piece
+        } else {
+            match &self.draft {
+                Some(draft) => draft.board.piece_at(self.board.drag?),
+                None if self.human_turn() => self.game.current().board().piece_at(self.board.drag?),
+                None => None,
+            }?
+        };
         Some((self.board.drag_pos?, piece))
     }
     fn result_banner(&mut self, ctx: &egui::Context, board: Rect) {
+        if self.draft.is_some() {
+            return;
+        }
         let Some(result) = self.game.result() else {
             return;
         };

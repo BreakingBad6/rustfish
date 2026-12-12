@@ -165,6 +165,90 @@ fn castling_is_done_by_moving_the_king() {
     app.quit_engine();
 }
 #[test]
+fn a_position_set_up_by_hand_is_analysed_when_done() {
+    let mut app = app_with_engine();
+    app.enter_setup();
+    assert!(app.live_info().is_none(), "no analysis while setting up");
+    let ctx = egui::Context::default();
+    let board = Rect::from_min_size(egui::Pos2::new(200.0, 50.0), egui::vec2(400.0, 400.0));
+    let palette = Rect::from_min_size(egui::Pos2::new(20.0, 100.0), board_view::PALETTE_SIZE);
+    let on_board = |sq: Square| board_view::square_rect(board, sq, false).center();
+    let click = |pos: egui::Pos2, button: egui::PointerButton, pressed: bool| {
+        ctx.input_mut(|i| {
+            i.events.clear();
+            i.events.push(egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: Default::default(),
+            })
+        });
+    };
+    let handle = |app: &mut App| app.handle_setup_input(&ctx, board, palette);
+    let drag = |app: &mut App, from: egui::Pos2, to: egui::Pos2| {
+        click(from, egui::PointerButton::Primary, true);
+        handle(app);
+        click(to, egui::PointerButton::Primary, false);
+        handle(app);
+    };
+    let remove = |app: &mut App, sq: Square| {
+        click(on_board(sq), egui::PointerButton::Secondary, true);
+        handle(app);
+    };
+    let piece_at = |app: &App, sq: Square| app.draft.as_ref().unwrap().board.piece_at(sq);
+    drag(&mut app, on_board(Square::E2), on_board(Square::E4));
+    remove(&mut app, Square::G7);
+    drag(
+        &mut app,
+        board_view::palette_cell(palette, 7).center(),
+        on_board(Square::G6),
+    );
+    assert_eq!(
+        piece_at(&app, Square::E4),
+        Some(Piece {
+            color: Color::White,
+            role: Role::Pawn
+        })
+    );
+    assert_eq!(piece_at(&app, Square::E2), None);
+    assert_eq!(piece_at(&app, Square::G7), None);
+    assert_eq!(
+        piece_at(&app, Square::G6),
+        Some(Piece {
+            color: Color::Black,
+            role: Role::Queen
+        })
+    );
+    assert!(app.live_info().is_none());
+    app.finish_setup();
+    let fen = "rnbqkbnr/pppppp1p/6q1/8/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 1";
+    assert!(app.draft.is_none());
+    assert_eq!(app.game.fen(), fen);
+    assert!(app.settings.side == Side::Both);
+    assert!(pump_until(&mut app, Duration::from_secs(20), |app| app
+        .live_info()
+        .is_some()));
+    assert!(wait_for_idle(&mut app));
+    assert_eq!(app.ply(), 0, "analysis only, the engine must not move");
+    assert!(app.current_eval().is_some());
+    app.enter_setup();
+    assert!(app.live_info().is_none());
+    remove(&mut app, Square::E8);
+    app.finish_setup();
+    assert!(app.draft.is_some(), "a position without a king is rejected");
+    assert_eq!(app.draft_error, Some(PositionErrorKinds::MISSING_KING));
+    assert!(!app.is_searching());
+    drag(
+        &mut app,
+        board_view::palette_cell(palette, 6).center(),
+        on_board(Square::E8),
+    );
+    app.finish_setup();
+    assert!(app.draft.is_none());
+    assert_eq!(app.game.fen(), fen);
+    app.quit_engine();
+}
+#[test]
 fn a_missing_engine_is_reported() {
     let mut app = App::new(Some("Z:/no/such/stockfish.exe".to_owned()));
     let failure = app

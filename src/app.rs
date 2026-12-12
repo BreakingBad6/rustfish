@@ -3,7 +3,7 @@ use crate::game::{landing, Eval, Game};
 use crate::pieces::PieceSet;
 use crate::uci::{Engine, EngineEvent, EngineSettings, SearchInfo};
 use egui::Rect;
-use shakmaty::{Color, Move, MoveList, Position, Square};
+use shakmaty::{Board, Color, Move, MoveList, Piece, Position, PositionErrorKinds, Square};
 use std::time::Instant;
 pub(crate) const MIN_ELO: u32 = 1320;
 pub(crate) const MAX_ELO: u32 = 3200;
@@ -88,6 +88,10 @@ pub(crate) struct Settings {
     pub(crate) theme: Theme,
     pub(crate) language: Language,
 }
+pub(crate) struct Draft {
+    pub(crate) board: Board,
+    pub(crate) turn: Color,
+}
 pub struct App {
     engine_arg: Option<String>,
     engine: Option<Engine>,
@@ -96,6 +100,9 @@ pub struct App {
     pub(crate) game: Game,
     pub(crate) settings: Settings,
     pub(crate) board: BoardView,
+    pub(crate) draft: Option<Draft>,
+    pub(crate) draft_error: Option<PositionErrorKinds>,
+    pub(crate) palette_drag: Option<Piece>,
     pub(crate) pieces: PieceSet,
     info: Option<(usize, SearchInfo)>,
     active: Option<ActiveSearch>,
@@ -132,6 +139,9 @@ impl App {
                 language: Language::load(),
             },
             board: BoardView::default(),
+            draft: None,
+            draft_error: None,
+            palette_drag: None,
             pieces: PieceSet::load(&crate::exe_dir().join("pieces")),
             info: None,
             active: None,
@@ -208,10 +218,16 @@ impl App {
                 .is_some_and(|color| color != self.game.turn())
     }
     pub(crate) fn current_eval(&self) -> Option<Eval> {
+        if self.draft.is_some() {
+            return None;
+        }
         let ply = self.game.ply();
         self.game.evals[ply].or_else(|| ply.checked_sub(1).and_then(|last| self.game.evals[last]))
     }
     pub(crate) fn live_info(&self) -> Option<SearchInfo> {
+        if self.draft.is_some() {
+            return None;
+        }
         self.info
             .as_ref()
             .filter(|(ply, _)| *ply == self.game.ply())
@@ -228,7 +244,7 @@ impl App {
             return;
         }
         let ply = self.game.ply();
-        let wanted = if self.game.result().is_some() {
+        let wanted = if self.draft.is_some() || self.game.result().is_some() {
             None
         } else if self.engine_turn() {
             Some(SearchKind::Play)
@@ -435,6 +451,124 @@ impl App {
             }
         }
     }
+    pub(crate) fn enter_setup(&mut self) {
+        let current = self.game.current();
+        let (board, turn) = (current.board().clone(), current.turn());
+        self.show_draft(board, turn);
+        self.confirm_new_game = None;
+        self.sync_engine();
+    }
+    pub(crate) fn cancel_setup(&mut self) {
+        self.draft = None;
+        self.draft_error = None;
+        self.board = BoardView::default();
+        self.palette_drag = None;
+        self.sync_engine();
+    }
+    pub(crate) fn finish_setup(&mut self) {
+        let Some(draft) = &self.draft else {
+            return;
+        };
+        match Game::from_board(draft.board.clone(), draft.turn) {
+            Ok(game) => {
+                self.draft = None;
+                self.draft_error = None;
+                self.game = game;
+                self.board = BoardView::default();
+                self.palette_drag = None;
+                self.info = None;
+                self.analysis_done = None;
+                self.choose_side(Side::Both);
+            }
+            Err(error) => self.draft_error = Some(error.kinds()),
+        }
+    }
+    pub(crate) fn show_draft(&mut self, board: Board, turn: Color) {
+        self.draft = Some(Draft { board, turn });
+        self.draft_error = None;
+        self.board = BoardView::default();
+        self.palette_drag = None;
+    }
+    pub(crate) fn handle_setup_input(&mut self, ctx: &egui::Context, board: Rect, palette: Rect) {
+        let (presses, releases, pointer) = ctx.input(|i| {
+            let mut presses = Vec::new();
+            let mut releases = Vec::new();
+            for event in &i.events {
+                if let egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    ..
+                } = event
+                {
+                    if *pressed {
+                        presses.push((*pos, *button));
+                    } else {
+                        releases.push((*pos, *button));
+                    }
+                }
+            }
+            (presses, releases, i.pointer.latest_pos())
+        });
+        let flipped = self.settings.flipped;
+        let square = |pos| board_view::square_at(board, pos, flipped);
+        let Some(draft) = self.draft.as_mut() else {
+            return;
+        };
+        self.board.drag_pos = if self.board.drag.is_some() || self.palette_drag.is_some() {
+            pointer
+        } else {
+            None
+        };
+        for (pos, button) in presses {
+            match (button, board_view::palette_piece_at(palette, pos)) {
+                (egui::PointerButton::Primary, Some(piece)) => self.palette_drag = Some(piece),
+                (egui::PointerButton::Primary, None) => {
+                    let Some(sq) = square(pos) else {
+                        continue;
+                    };
+                    if let Some(from) = self.board.selected.take() {
+                        if from != sq {
+                            if let Some(piece) = draft.board.remove_piece_at(from) {
+                                draft.board.set_piece_at(sq, piece);
+                            }
+                            continue;
+                        }
+                    }
+                    self.board.drag = draft.board.piece_at(sq).is_some().then_some(sq);
+                }
+                (egui::PointerButton::Secondary, _) => {
+                    if let Some(sq) = square(pos) {
+                        draft.board.discard_piece_at(sq);
+                        self.board.selected = None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (pos, button) in releases {
+            if button != egui::PointerButton::Primary {
+                continue;
+            }
+            let target = square(pos);
+            if let Some(piece) = self.palette_drag.take() {
+                if let Some(sq) = target {
+                    self.board.selected = None;
+                    draft.board.set_piece_at(sq, piece);
+                }
+            } else if let Some(from) = self.board.drag.take() {
+                match target {
+                    Some(to) if to != from => {
+                        self.board.selected = None;
+                        if let Some(piece) = draft.board.remove_piece_at(from) {
+                            draft.board.set_piece_at(to, piece);
+                        }
+                    }
+                    _ => self.board.selected = Some(from),
+                }
+            }
+        }
+    }
     pub(crate) fn finish_promotion(&mut self, mv: Move) {
         self.board.pending_promotion = None;
         if self.human_turn() {
@@ -547,6 +681,29 @@ mod tests {
         };
         assert_eq!(to_white_eval(&mate, Color::Black), Some(Eval::Mate(-3)));
         assert_eq!(to_white_eval(&SearchInfo::default(), Color::White), None);
+    }
+    #[test]
+    fn palette_cells_map_back_to_pieces() {
+        let palette = Rect::from_min_size(Pos2::new(10.0, 20.0), board_view::PALETTE_SIZE);
+        for (index, piece) in board_view::PALETTE.iter().enumerate() {
+            let cell = board_view::palette_cell(palette, index);
+            assert_eq!(
+                palette.contains(cell.min) && palette.contains(cell.max),
+                true
+            );
+            assert_eq!(
+                board_view::palette_piece_at(palette, cell.center()),
+                Some(*piece)
+            );
+        }
+        assert_eq!(
+            board_view::palette_piece_at(palette, Pos2::new(9.0, 30.0)),
+            None
+        );
+        assert_eq!(
+            board_view::palette_piece_at(palette, palette.right_bottom() + egui::vec2(1.0, 1.0)),
+            None
+        );
     }
     #[test]
     fn mouse_position_maps_to_board_squares() {

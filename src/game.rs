@@ -1,6 +1,7 @@
 use shakmaty::{
-    fen::Fen, san::SanPlus, uci::UciMove, CastlingMode, Chess, Color, EnPassantMode, File,
-    KnownOutcome, Move, MoveList, Position, Square,
+    fen::Fen, san::SanPlus, uci::UciMove, Bitboard, Board, CastlingMode, Chess, Color,
+    EnPassantMode, File, FromSetup, KnownOutcome, Move, MoveList, Piece, Position, PositionError,
+    Role, Setup, Square,
 };
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GameResult {
@@ -55,21 +56,58 @@ impl Game {
         Game::from_fen(START_FEN).unwrap()
     }
     pub fn from_fen(fen: &str) -> Result<Game, String> {
-        let start: Chess = fen
+        let setup = fen
             .trim()
             .parse::<Fen>()
             .map_err(|e| format!("invalid FEN: {e}"))?
-            .into_position(CastlingMode::Standard)
-            .map_err(|e| e.to_string())?;
+            .into_setup();
+        Game::from_setup(setup).map_err(|e| e.to_string())
+    }
+    pub fn from_board(board: Board, turn: Color) -> Result<Game, PositionError<Chess>> {
+        let mut castling_rights = Bitboard::EMPTY;
+        for (color, king, rooks) in [
+            (Color::White, Square::E1, [Square::H1, Square::A1]),
+            (Color::Black, Square::E8, [Square::H8, Square::A8]),
+        ] {
+            for rook in rooks {
+                if board.piece_at(king)
+                    == Some(Piece {
+                        color,
+                        role: Role::King,
+                    })
+                    && board.piece_at(rook)
+                        == Some(Piece {
+                            color,
+                            role: Role::Rook,
+                        })
+                {
+                    castling_rights |= Bitboard::from_square(rook);
+                }
+            }
+        }
+        Game::from_setup(Setup {
+            board,
+            turn,
+            castling_rights,
+            ep_square: None,
+            ..Setup::default()
+        })
+    }
+    fn from_setup(setup: Setup) -> Result<Game, PositionError<Chess>> {
+        Chess::from_setup(setup, CastlingMode::Standard)
+            .or_else(|error| error.ignore_impossible_check())
+            .map(Game::from_position)
+    }
+    fn from_position(start: Chess) -> Game {
         let key = position_key(&start);
-        Ok(Game {
+        Game {
             start: start.clone(),
             positions: vec![start],
             moves: Vec::new(),
             sans: Vec::new(),
             keys: vec![key],
             evals: vec![None],
-        })
+        }
     }
     pub fn current(&self) -> &Chess {
         self.positions.last().unwrap()
@@ -304,6 +342,44 @@ mod tests {
         assert_eq!(game.sans()[8], "O-O-O");
         assert_eq!(role_at(&game, Square::C1), Some(Role::King));
         assert_eq!(role_at(&game, Square::D1), Some(Role::Rook));
+    }
+    #[test]
+    fn a_position_built_by_hand_becomes_a_game() {
+        let fen = |board: Board| Game::from_board(board, Color::White).map(|game| game.fen());
+        assert_eq!(fen(Board::default()).unwrap(), START_FEN);
+        let mut board = Board::default();
+        board.discard_piece_at(Square::A1);
+        assert_eq!(
+            fen(board).unwrap(),
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/1NBQKBNR w Kkq - 0 1"
+        );
+        let kinds = |board: Board| Game::from_board(board, Color::White).err().unwrap().kinds();
+        let mut board = Board::default();
+        board.discard_piece_at(Square::E8);
+        assert_eq!(kinds(board), shakmaty::PositionErrorKinds::MISSING_KING);
+        let mut board = Board::default();
+        board.discard_piece_at(Square::A1);
+        board.set_piece_at(
+            Square::A1,
+            Piece {
+                color: Color::White,
+                role: Role::Pawn,
+            },
+        );
+        board.discard_piece_at(Square::A2);
+        assert_eq!(
+            kinds(board),
+            shakmaty::PositionErrorKinds::PAWNS_ON_BACKRANK
+        );
+        let mut board = Board::default();
+        board.set_piece_at(
+            Square::E4,
+            Piece {
+                color: Color::White,
+                role: Role::Queen,
+            },
+        );
+        assert!(kinds(board).contains(shakmaty::PositionErrorKinds::TOO_MUCH_MATERIAL));
     }
     #[test]
     fn fools_mate_is_checkmate() {

@@ -1,7 +1,9 @@
 use crate::game::landing;
 use crate::pieces::PieceSet;
-use egui::{pos2, vec2, Align2, Color32, FontFamily, FontId, Pos2, Rect, Stroke, StrokeKind, Ui};
-use shakmaty::{Chess, File, Move, MoveList, Piece, Position, Rank, Square};
+use egui::{
+    pos2, vec2, Align2, Color32, FontFamily, FontId, Pos2, Rect, Stroke, StrokeKind, Ui, Vec2,
+};
+use shakmaty::{Board, Color, File, Move, MoveList, Piece, Rank, Role, Square};
 #[derive(Default)]
 pub struct BoardView {
     pub selected: Option<Square>,
@@ -85,11 +87,78 @@ fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(r, g, b, a)
 }
 pub struct BoardDraw<'a> {
-    pub pos: &'a Chess,
+    pub board: &'a Board,
     pub legal: &'a MoveList,
     pub flipped: bool,
     pub last_move: Option<Move>,
     pub highlight: Option<Move>,
+    pub check: Option<Square>,
+}
+const PALETTE_CELL: f32 = 56.0;
+pub const PALETTE_SIZE: Vec2 = vec2(2.0 * PALETTE_CELL, 6.0 * PALETTE_CELL);
+pub const PALETTE: [Piece; 12] = [
+    Piece {
+        color: Color::White,
+        role: Role::King,
+    },
+    Piece {
+        color: Color::White,
+        role: Role::Queen,
+    },
+    Piece {
+        color: Color::White,
+        role: Role::Rook,
+    },
+    Piece {
+        color: Color::White,
+        role: Role::Bishop,
+    },
+    Piece {
+        color: Color::White,
+        role: Role::Knight,
+    },
+    Piece {
+        color: Color::White,
+        role: Role::Pawn,
+    },
+    Piece {
+        color: Color::Black,
+        role: Role::King,
+    },
+    Piece {
+        color: Color::Black,
+        role: Role::Queen,
+    },
+    Piece {
+        color: Color::Black,
+        role: Role::Rook,
+    },
+    Piece {
+        color: Color::Black,
+        role: Role::Bishop,
+    },
+    Piece {
+        color: Color::Black,
+        role: Role::Knight,
+    },
+    Piece {
+        color: Color::Black,
+        role: Role::Pawn,
+    },
+];
+pub fn palette_cell(palette: Rect, index: usize) -> Rect {
+    let (col, row) = (index / 6, index % 6);
+    Rect::from_min_size(
+        palette.min + vec2(col as f32 * PALETTE_CELL, row as f32 * PALETTE_CELL),
+        vec2(PALETTE_CELL, PALETTE_CELL),
+    )
+}
+pub fn palette_piece_at(palette: Rect, pos: Pos2) -> Option<Piece> {
+    PALETTE
+        .iter()
+        .enumerate()
+        .find(|(index, _)| palette_cell(palette, *index).contains(pos))
+        .map(|(_, piece)| *piece)
 }
 pub const MARGIN: f32 = 6.0;
 pub const COORDINATE_SPACE: f32 = 20.0;
@@ -163,10 +232,8 @@ pub fn draw(
             painter.rect_filled(square_rect(board, sq, draw.flipped), 0, colors.last_move);
         }
     }
-    if draw.pos.is_check() {
-        if let Some(king) = draw.pos.board().king_of(draw.pos.turn()) {
-            painter.rect_filled(square_rect(board, king, draw.flipped), 0, colors.check);
-        }
+    if let Some(king) = draw.check {
+        painter.rect_filled(square_rect(board, king, draw.flipped), 0, colors.check);
     }
     if let Some(sq) = view.selected {
         painter.rect_filled(square_rect(board, sq, draw.flipped), 0, colors.selected);
@@ -177,7 +244,7 @@ pub fn draw(
         if view.drag == Some(sq) {
             continue;
         }
-        if let Some(piece) = draw.pos.board().piece_at(sq) {
+        if let Some(piece) = draw.board.piece_at(sq) {
             pieces.paint_at(
                 ui.ctx(),
                 &painter,
