@@ -7,8 +7,6 @@ use shakmaty::{Board, Color, Move, MoveList, Piece, Position, PositionErrorKinds
 use std::time::Instant;
 pub(crate) const MIN_ELO: u32 = 1320;
 pub(crate) const MAX_ELO: u32 = 3200;
-pub(crate) const ANALYSE_DEPTH: u32 = 18;
-pub(crate) const ANALYSE_TIME_MS: u64 = 800;
 const HASH_MB: u32 = 256;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Language {
@@ -63,16 +61,22 @@ impl Side {
         }
     }
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SearchKind {
     Play,
     Analyse,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SearchSpec {
+    ply: usize,
+    kind: SearchKind,
+    settings: EngineSettings,
+    move_time_ms: u64,
+}
 #[derive(Clone, Copy)]
 struct ActiveSearch {
     id: u64,
-    ply: usize,
-    kind: SearchKind,
+    spec: SearchSpec,
 }
 pub(crate) enum EngineState {
     Starting,
@@ -106,7 +110,7 @@ pub struct App {
     pub(crate) pieces: PieceSet,
     info: Option<(usize, SearchInfo)>,
     active: Option<ActiveSearch>,
-    analysis_done: Option<usize>,
+    analysis_done: Option<SearchSpec>,
     pub(crate) message: Option<(String, Instant)>,
     pub(crate) confirm_new_game: Option<Instant>,
     pub(crate) fen_input: String,
@@ -173,6 +177,7 @@ impl App {
     fn connect_engine(&mut self) {
         self.active = None;
         self.info = None;
+        self.analysis_done = None;
         let found =
             crate::find_engine(self.engine_arg.clone()).and_then(|path| Engine::spawn(&path));
         self.engine_state = match found {
@@ -186,9 +191,17 @@ impl App {
             }
         };
     }
+    pub(crate) fn strength_locked_full(&self) -> bool {
+        self.settings.side == Side::Both || self.draft.is_some()
+    }
     fn engine_settings(&self) -> EngineSettings {
+        let elo = if self.strength_locked_full() || self.settings.elo >= MAX_ELO {
+            None
+        } else {
+            Some(self.settings.elo)
+        };
         EngineSettings {
-            elo: (self.settings.elo < MAX_ELO).then_some(self.settings.elo),
+            elo,
             threads: self.threads,
             hash_mb: HASH_MB,
         }
@@ -237,35 +250,43 @@ impl App {
         self.active.is_some()
     }
     pub(crate) fn active_kind(&self) -> Option<SearchKind> {
-        self.active.map(|active| active.kind)
+        self.active.map(|active| active.spec.kind)
     }
     pub(crate) fn sync_engine(&mut self) {
         if self.engine.as_ref().is_none_or(|engine| !engine.ready) {
             return;
         }
         let ply = self.game.ply();
+        let settings = self.engine_settings();
+        let move_time_ms = self.settings.move_time_ms;
+        let analyse_spec = SearchSpec {
+            ply,
+            kind: SearchKind::Analyse,
+            settings,
+            move_time_ms,
+        };
         let wanted = if self.draft.is_some() || self.game.result().is_some() {
             None
         } else if self.engine_turn() {
-            Some(SearchKind::Play)
-        } else if self.settings.hints && self.analysis_done != Some(ply) {
-            Some(SearchKind::Analyse)
+            Some(SearchSpec {
+                ply,
+                kind: SearchKind::Play,
+                settings,
+                move_time_ms,
+            })
+        } else if self.settings.hints && self.analysis_done != Some(analyse_spec) {
+            Some(analyse_spec)
         } else {
             None
         };
-        if self
-            .active
-            .as_ref()
-            .is_some_and(|active| active.ply == ply && Some(active.kind) == wanted)
-        {
+        if wanted.is_some_and(|spec| self.active.is_some_and(|active| active.spec == spec)) {
             return;
         }
-        let settings = self.engine_settings();
         let position = self.game.position_command();
         let engine = self.engine.as_mut().unwrap();
         engine.set_settings(settings);
-        let kind = match wanted {
-            Some(kind) => kind,
+        let spec = match wanted {
+            Some(spec) => spec,
             None => {
                 let stopped = if engine.is_searching() {
                     engine.stop()
@@ -279,16 +300,14 @@ impl App {
                 self.active = None;
                 if !self.settings.hints {
                     self.info = None;
+                    self.analysis_done = None;
                 }
                 return;
             }
         };
-        let go = match kind {
-            SearchKind::Play => format!("movetime {}", self.settings.move_time_ms),
-            SearchKind::Analyse => format!("depth {ANALYSE_DEPTH} movetime {ANALYSE_TIME_MS}"),
-        };
+        let go = format!("movetime {}", spec.move_time_ms);
         match engine.start_search(&position, &go) {
-            Ok(id) => self.active = Some(ActiveSearch { id, ply, kind }),
+            Ok(id) => self.active = Some(ActiveSearch { id, spec }),
             Err(reason) => self.fail_engine(reason),
         }
     }
@@ -313,13 +332,13 @@ impl App {
         let Some(active) = self.active else {
             return;
         };
-        if active.id != search || active.ply != self.game.ply() {
+        if active.id != search || active.spec.ply != self.game.ply() {
             return;
         }
         if let Some(eval) = to_white_eval(&info, self.game.turn()) {
-            self.game.evals[active.ply] = Some(eval);
+            self.game.evals[active.spec.ply] = Some(eval);
         }
-        self.info = Some((active.ply, info));
+        self.info = Some((active.spec.ply, info));
     }
     fn on_best_move(&mut self, search: u64, best: Option<String>) {
         let Some(active) = self.active else {
@@ -329,9 +348,9 @@ impl App {
             return;
         }
         self.active = None;
-        match active.kind {
+        match active.spec.kind {
             SearchKind::Play => {
-                if active.ply == self.game.ply() && self.engine_turn() {
+                if active.spec.ply == self.game.ply() && self.engine_turn() {
                     match best.as_deref().and_then(|uci| self.game.move_from_uci(uci)) {
                         Some(mv) => self.play(mv),
                         None => self.fail_engine("the engine returned an unknown move".to_owned()),
@@ -341,7 +360,7 @@ impl App {
                 }
             }
             SearchKind::Analyse => {
-                self.analysis_done = Some(active.ply);
+                self.analysis_done = Some(active.spec);
                 self.sync_engine();
             }
         }
@@ -681,6 +700,37 @@ mod tests {
         };
         assert_eq!(to_white_eval(&mate, Color::Black), Some(Eval::Mate(-3)));
         assert_eq!(to_white_eval(&SearchInfo::default(), Color::White), None);
+    }
+    #[test]
+    fn strength_is_locked_full_in_analysis_and_setup_modes() {
+        let mut app = App::new(Some("Z:/no/such/stockfish.exe".to_owned()));
+        assert_eq!(app.settings.elo, 1500);
+        assert!(!app.strength_locked_full());
+        assert_eq!(app.engine_settings().elo, Some(1500));
+
+        app.choose_side(Side::Black);
+        assert!(!app.strength_locked_full());
+        assert_eq!(app.engine_settings().elo, Some(1500));
+
+        app.choose_side(Side::Both);
+        assert!(app.strength_locked_full());
+        assert_eq!(app.engine_settings().elo, None);
+        assert_eq!(app.settings.elo, 1500);
+
+        app.choose_side(Side::White);
+        assert!(!app.strength_locked_full());
+        assert_eq!(app.engine_settings().elo, Some(1500));
+
+        app.enter_setup();
+        assert!(app.strength_locked_full());
+        assert_eq!(app.engine_settings().elo, None);
+
+        app.cancel_setup();
+        assert!(!app.strength_locked_full());
+        assert_eq!(app.engine_settings().elo, Some(1500));
+
+        app.settings.elo = MAX_ELO;
+        assert_eq!(app.engine_settings().elo, None);
     }
     #[test]
     fn palette_cells_map_back_to_pieces() {

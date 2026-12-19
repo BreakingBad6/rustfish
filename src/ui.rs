@@ -348,28 +348,47 @@ impl App {
                 }
             });
             let strength_label = self.tr("棋力", "Strength").to_owned();
-            let mut elo = self.settings.elo;
+            let locked_full = self.strength_locked_full();
+            let mut display_elo = if locked_full {
+                MAX_ELO
+            } else {
+                self.settings.elo
+            };
             let moved = ui
                 .horizontal(|ui| {
                     ui.add(Label::new(RichText::new(strength_label).color(TEXT_DIM)));
-                    let slider = egui::Slider::new(&mut elo, MIN_ELO..=MAX_ELO)
+                    let slider = egui::Slider::new(&mut display_elo, MIN_ELO..=MAX_ELO)
                         .step_by(10.0)
                         .show_value(false);
-                    let moved = bordered_slider(ui, slider).changed();
-                    let text = if elo >= MAX_ELO {
+                    let moved = ui
+                        .add_enabled_ui(!locked_full, |ui| bordered_slider(ui, slider))
+                        .inner
+                        .changed();
+                    let text = if locked_full {
+                        self.tr("不限制（已锁定）", "No limit (locked)").to_owned()
+                    } else if display_elo >= MAX_ELO {
                         self.tr("不限制", "No limit").to_owned()
                     } else {
-                        format!("{}{elo}", self.tr("等级分 ", "Elo "))
+                        format!("{}{display_elo}", self.tr("等级分 ", "Elo "))
                     };
                     ui.add(Label::new(RichText::new(text).color(TEXT_DIM)));
                     moved
                 })
                 .inner;
-            if moved {
-                self.settings.elo = elo;
+            if !locked_full && moved {
+                self.settings.elo = display_elo;
                 self.settings_changed();
             }
-            if elo >= MAX_ELO {
+            if locked_full {
+                ui.label(
+                    RichText::new(self.tr(
+                        "分析 / 摆局面模式下锁定火力全开。",
+                        "Locked to full strength in analysis / setup mode.",
+                    ))
+                    .small()
+                    .color(TEXT_DIM),
+                );
+            } else if display_elo >= MAX_ELO {
                 ui.label(
                     RichText::new(self.tr(
                         "引擎火力全开，远超人类顶尖水平。",
@@ -384,7 +403,7 @@ impl App {
             let moved = ui
                 .horizontal(|ui| {
                     ui.add(Label::new(RichText::new(time_label).color(TEXT_DIM)));
-                    let slider = egui::Slider::new(&mut seconds, 0.1..=5.0)
+                    let slider = egui::Slider::new(&mut seconds, 0.1..=10.0)
                         .logarithmic(true)
                         .show_value(false);
                     let moved = bordered_slider(ui, slider).changed();
@@ -394,8 +413,11 @@ impl App {
                 })
                 .inner;
             if moved {
-                self.settings.move_time_ms = (seconds * 1000.0).round() as u64;
-                self.settings_changed();
+                let new_ms = ((seconds * 10.0).round() as u64 * 100).clamp(100, 10_000);
+                if new_ms != self.settings.move_time_ms {
+                    self.settings.move_time_ms = new_ms;
+                    self.settings_changed();
+                }
             }
             let hints = self.tr(
                 "显示引擎提示（评估和建议着法）",

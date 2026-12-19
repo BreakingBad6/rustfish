@@ -1,7 +1,6 @@
-use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -60,12 +59,19 @@ enum ReaderMsg {
 fn number<T: std::str::FromStr>(tokens: &mut std::str::SplitWhitespace<'_>) -> Option<T> {
     tokens.next().and_then(|value| value.parse().ok())
 }
+struct QueuedSearch {
+    id: u64,
+    position: String,
+    go: String,
+}
 pub struct Engine {
     child: Option<Child>,
-    stdin: Option<ChildStdin>,
+    stdin: Option<Box<dyn Write + Send>>,
     rx: Receiver<ReaderMsg>,
     name: String,
-    pending: VecDeque<u64>,
+    searching: Option<u64>,
+    queued_search: Option<QueuedSearch>,
+    stop_sent: bool,
     next_search: u64,
     settings: EngineSettings,
     settings_dirty: bool,
@@ -102,10 +108,12 @@ impl Engine {
         });
         let mut engine = Engine {
             child: Some(child),
-            stdin: Some(stdin),
+            stdin: Some(Box::new(stdin)),
             rx,
             name: String::new(),
-            pending: VecDeque::new(),
+            searching: None,
+            queued_search: None,
+            stop_sent: false,
             next_search: 0,
             settings: EngineSettings::default(),
             settings_dirty: false,
@@ -121,29 +129,42 @@ impl Engine {
         if settings != self.settings {
             self.settings = settings;
             self.settings_dirty = true;
-            self.apply_pending();
+            let _ = self.flush_idle();
         }
     }
     pub fn new_game(&mut self) {
         self.new_game_pending = true;
-        self.apply_pending();
+        let _ = self.flush_idle();
     }
     pub fn start_search(&mut self, position: &str, go: &str) -> Result<u64, String> {
-        self.stop()?;
-        self.send(&format!("position {position}"))?;
-        self.send(&format!("go {go}"))?;
         self.next_search += 1;
-        self.pending.push_back(self.next_search);
-        Ok(self.next_search)
+        let id = self.next_search;
+        self.queued_search = Some(QueuedSearch {
+            id,
+            position: position.to_owned(),
+            go: go.to_owned(),
+        });
+        if self.searching.is_some() {
+            if !self.stop_sent {
+                self.send("stop")?;
+                self.stop_sent = true;
+            }
+            Ok(id)
+        } else {
+            self.flush_idle()?;
+            Ok(id)
+        }
     }
     pub fn stop(&mut self) -> Result<(), String> {
-        if self.is_searching() {
+        self.queued_search = None;
+        if self.searching.is_some() && !self.stop_sent {
             self.send("stop")?;
+            self.stop_sent = true;
         }
         Ok(())
     }
     pub fn is_searching(&self) -> bool {
-        !self.pending.is_empty()
+        self.searching.is_some() || self.queued_search.is_some()
     }
     pub fn poll(&mut self) -> Option<EngineEvent> {
         loop {
@@ -178,11 +199,13 @@ impl Engine {
             let _ = child.wait();
         }
         self.stdin = None;
-        self.pending.clear();
+        self.searching = None;
+        self.queued_search = None;
+        self.stop_sent = false;
     }
-    fn apply_pending(&mut self) {
-        if self.is_searching() || !self.ready {
-            return;
+    fn apply_pending(&mut self) -> Result<(), String> {
+        if self.searching.is_some() || !self.ready {
+            return Ok(());
         }
         let mut commands = Vec::new();
         if self.new_game_pending {
@@ -197,10 +220,22 @@ impl Engine {
             commands.push("isready".to_owned());
         }
         for command in commands {
-            if self.send(&command).is_err() {
-                return;
-            }
+            self.send(&command)?;
         }
+        Ok(())
+    }
+    fn flush_idle(&mut self) -> Result<(), String> {
+        if self.searching.is_some() || !self.ready {
+            return Ok(());
+        }
+        self.apply_pending()?;
+        if let Some(next) = self.queued_search.take() {
+            self.send(&format!("position {}", next.position))?;
+            self.send(&format!("go {}", next.go))?;
+            self.searching = Some(next.id);
+            self.stop_sent = false;
+        }
+        Ok(())
     }
     fn handle_line(&mut self, line: &str) -> Option<EngineEvent> {
         let mut tokens = line.split_whitespace();
@@ -214,7 +249,7 @@ impl Engine {
             "uciok" => {
                 self.ready = true;
                 self.settings_dirty = true;
-                self.apply_pending();
+                let _ = self.flush_idle();
                 Some(EngineEvent::Ready {
                     name: self.name.clone(),
                 })
@@ -225,8 +260,9 @@ impl Engine {
                     .next()
                     .filter(|token| *token != "(none)" && *token != "0000")
                     .map(str::to_owned);
-                let search = self.pending.pop_front().unwrap_or(0);
-                self.apply_pending();
+                let search = self.searching.take().unwrap_or(0);
+                self.stop_sent = false;
+                let _ = self.flush_idle();
                 Some(EngineEvent::BestMove { search, best })
             }
             _ => None,
@@ -260,7 +296,7 @@ impl Engine {
             None
         } else {
             Some(EngineEvent::Info {
-                search: *self.pending.front().unwrap_or(&0),
+                search: self.searching.unwrap_or(0),
                 info,
             })
         }
@@ -291,6 +327,31 @@ impl Drop for Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
+    #[derive(Clone, Default)]
+    struct RecordingWriter(Arc<Mutex<Vec<u8>>>);
+    impl RecordingWriter {
+        fn lines(&self) -> Vec<String> {
+            let bytes = self.0.lock().unwrap();
+            String::from_utf8(bytes.clone())
+                .unwrap()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+        fn clear(&self) {
+            self.0.lock().unwrap().clear();
+        }
+    }
+    impl Write for RecordingWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
     fn engine() -> Engine {
         let (_tx, rx) = mpsc::channel();
         Engine {
@@ -298,7 +359,9 @@ mod tests {
             stdin: None,
             rx,
             name: String::new(),
-            pending: VecDeque::new(),
+            searching: None,
+            queued_search: None,
+            stop_sent: false,
             next_search: 0,
             settings: EngineSettings::default(),
             settings_dirty: false,
@@ -307,6 +370,12 @@ mod tests {
             dead: false,
             ready: true,
         }
+    }
+    fn recorded_engine() -> (Engine, RecordingWriter) {
+        let writer = RecordingWriter::default();
+        let mut engine = engine();
+        engine.stdin = Some(Box::new(writer.clone()));
+        (engine, writer)
     }
     #[test]
     fn settings_become_setoption_commands() {
@@ -342,7 +411,7 @@ mod tests {
             None
         );
         assert_eq!(engine.name, "Stockfish 19");
-        engine.pending.push_back(7);
+        engine.searching = Some(7);
         let event = engine.handle_line(
             "info depth 20 seldepth 28 multipv 1 score cp 34 nodes 123456 nps 900000 hashfull 40 time 137 pv e2e4 e7e5 g1f3",
         );
@@ -389,5 +458,83 @@ mod tests {
                 best: None,
             })
         );
+    }
+    #[test]
+    fn settings_and_rapid_searches_wait_for_bestmove() {
+        let (mut engine, writer) = recorded_engine();
+        let id1 = engine.start_search("startpos", "movetime 500").unwrap();
+        assert_eq!(id1, 1);
+        assert_eq!(writer.lines(), ["position startpos", "go movetime 500"]);
+        writer.clear();
+
+        engine.set_settings(EngineSettings {
+            elo: Some(1800),
+            threads: 2,
+            hash_mb: 128,
+        });
+        let id2 = engine
+            .start_search("startpos moves e2e4", "movetime 800")
+            .unwrap();
+        engine.set_settings(EngineSettings {
+            elo: None,
+            threads: 4,
+            hash_mb: 256,
+        });
+        let id3 = engine
+            .start_search("startpos moves e2e4 e7e5", "movetime 1200")
+            .unwrap();
+        assert_eq!((id2, id3), (2, 3));
+        assert_eq!(writer.lines(), ["stop"]);
+        writer.clear();
+
+        assert_eq!(
+            engine.handle_line("bestmove e2e4"),
+            Some(EngineEvent::BestMove {
+                search: 1,
+                best: Some("e2e4".into()),
+            })
+        );
+        assert_eq!(
+            writer.lines(),
+            [
+                "setoption name UCI_LimitStrength value false",
+                "setoption name Threads value 4",
+                "setoption name Hash value 256",
+                "isready",
+                "position startpos moves e2e4 e7e5",
+                "go movetime 1200",
+            ]
+        );
+        assert!(engine.is_searching());
+    }
+    #[test]
+    fn stop_cancels_queued_search_but_applies_pending_settings() {
+        let (mut engine, writer) = recorded_engine();
+        engine.start_search("startpos", "movetime 500").unwrap();
+        writer.clear();
+
+        engine.set_settings(EngineSettings {
+            elo: None,
+            threads: 4,
+            hash_mb: 256,
+        });
+        engine
+            .start_search("startpos moves d2d4", "movetime 1000")
+            .unwrap();
+        engine.stop().unwrap();
+        assert_eq!(writer.lines(), ["stop"]);
+        writer.clear();
+
+        engine.handle_line("bestmove e2e4");
+        assert_eq!(
+            writer.lines(),
+            [
+                "setoption name UCI_LimitStrength value false",
+                "setoption name Threads value 4",
+                "setoption name Hash value 256",
+                "isready",
+            ]
+        );
+        assert!(!engine.is_searching());
     }
 }
