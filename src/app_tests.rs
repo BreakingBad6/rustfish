@@ -256,22 +256,24 @@ fn a_position_set_up_by_hand_is_analysed_when_done() {
 fn analysis_locks_full_strength_and_respects_move_time() {
     let mut app = app_with_engine();
     assert!(wait_for_idle(&mut app));
-    assert_eq!(app.engine_settings().elo, Some(1500));
+    assert_eq!(app.play_settings().elo, Some(1500));
+    assert_eq!(app.analysis_settings().elo, None);
+    assert_eq!(
+        app.analysis_done.unwrap().settings.elo,
+        None,
+        "analysis must use full strength even while playing an Elo-limited opponent"
+    );
 
     app.choose_side(Side::Both);
     assert!(app.strength_locked_full());
-    assert_eq!(app.engine_settings().elo, None);
+    assert_eq!(app.play_settings().elo, None);
+    assert_eq!(app.analysis_settings().elo, None);
     assert_eq!(app.settings.elo, 1500);
-    assert!(app.is_searching(), "switching to analysis mode should re-analyse");
-    assert!(wait_for_idle(&mut app));
-    assert_eq!(app.analysis_done.unwrap().settings.elo, None);
 
     app.choose_side(Side::White);
     assert!(!app.strength_locked_full());
-    assert_eq!(app.engine_settings().elo, Some(1500));
-    assert!(app.is_searching(), "restoring Elo should re-analyse");
-    assert!(wait_for_idle(&mut app));
-    assert_eq!(app.analysis_done.unwrap().settings.elo, Some(1500));
+    assert_eq!(app.play_settings().elo, Some(1500));
+    assert_eq!(app.analysis_settings().elo, None);
 
     app.choose_side(Side::Both);
     assert!(wait_for_idle(&mut app));
@@ -291,24 +293,62 @@ fn analysis_locks_full_strength_and_respects_move_time() {
     app.quit_engine();
 }
 #[test]
+fn ai_opponent_uses_limited_elo_while_analysis_uses_full_strength() {
+    let mut app = app_with_engine();
+    assert!(wait_for_idle(&mut app));
+    assert_eq!(app.settings.side, Side::White);
+    assert_eq!(app.settings.elo, 1500);
+    assert!(app.settings.hints);
+    assert_eq!(app.analysis_done.unwrap().settings.elo, None);
+    assert!(app.game.eval_full[0]);
+
+    let legal = app.game.legal_moves();
+    assert!(app.try_move(Square::E2, Square::E4, &legal));
+    let play_spec = app.active.expect("AI should be thinking").spec;
+    assert_eq!(play_spec.kind, SearchKind::Play);
+    assert_eq!(play_spec.settings.elo, Some(1500));
+    assert!(
+        app.live_info().is_none(),
+        "limited-Elo play search info must not leak as analysis hint"
+    );
+
+    assert!(pump_until(&mut app, Duration::from_secs(20), |app| app
+        .ply()
+        == 2));
+    assert!(wait_for_idle(&mut app));
+    let after_ai = app
+        .analysis_done
+        .expect("ply 2 should be analysed after AI moves");
+    assert_eq!(after_ai.ply, 2);
+    assert_eq!(after_ai.kind, SearchKind::Analyse);
+    assert_eq!(after_ai.settings.elo, None);
+    assert!(app.game.eval_full[2]);
+    assert!(app.live_info().is_some());
+    app.quit_engine();
+}
+#[test]
 fn changing_settings_and_hints_retriggers_analysis() {
     let mut app = app_with_engine();
     assert!(wait_for_idle(&mut app));
     let first_id = app.analysis_done.unwrap();
-    assert_eq!(first_id.settings.elo, Some(1500));
+    assert_eq!(first_id.settings.elo, None);
 
     app.settings.elo = 2000;
     app.settings_changed();
-    assert!(app.is_searching(), "changing Elo after analysis should re-analyse");
-    assert_eq!(app.active.unwrap().spec.settings.elo, Some(2000));
+    assert!(
+        !app.is_searching(),
+        "changing AI opponent Elo on human turn should not re-run already full-strength analysis"
+    );
+    assert_eq!(app.play_settings().elo, Some(2000));
 
     app.settings.move_time_ms = 700;
     app.settings_changed();
-    assert!(app.is_searching(), "changing move time mid-search should restart");
+    assert!(app.is_searching(), "changing move time should restart analysis");
     assert_eq!(app.active.unwrap().spec.move_time_ms, 700);
+    assert_eq!(app.active.unwrap().spec.settings.elo, None);
     assert!(wait_for_idle(&mut app));
     let updated = app.analysis_done.unwrap();
-    assert_eq!(updated.settings.elo, Some(2000));
+    assert_eq!(updated.settings.elo, None);
     assert_eq!(updated.move_time_ms, 700);
 
     app.settings.hints = false;
@@ -322,6 +362,60 @@ fn changing_settings_and_hints_retriggers_analysis() {
     assert!(app.is_searching(), "re-enabling hints should re-analyse");
     assert!(wait_for_idle(&mut app));
     assert!(app.live_info().is_some());
+    app.quit_engine();
+}
+#[test]
+fn pgn_input_and_batch_analysis_fill_eval_chart() {
+    let mut app = app_with_engine();
+    app.choose_side(Side::Both);
+    app.settings.move_time_ms = 150;
+    app.pgn_input = "1. e4 e5 2. Nf3 Nc6".to_owned();
+    app.apply_pgn_input(true);
+    assert_eq!(app.ply(), 4);
+    assert_eq!(app.game.sans(), ["e4", "e5", "Nf3", "Nc6"]);
+
+    app.start_batch_analysis();
+    assert!(app.batch_progress().is_some());
+    assert!(wait_for_idle(&mut app));
+    assert!(app.batch_progress().is_none());
+    for ply in 0..=4 {
+        assert!(
+            app.game.evals[ply].is_some(),
+            "ply {ply} should have an evaluation"
+        );
+        assert!(
+            app.game.eval_full[ply],
+            "ply {ply} evaluation should be full strength"
+        );
+    }
+    app.quit_engine();
+}
+#[test]
+fn analysis_only_two_seconds_runs_full_time_and_matches_bestmove() {
+    let mut app = app_with_engine();
+    app.choose_side(Side::Both);
+    assert!(wait_for_idle(&mut app));
+    app.settings.move_time_ms = 2000;
+    let t0 = Instant::now();
+    app.load_fen("2b5/1r6/2kBp1p1/p2pP1P1/2pP4/1pP3K1/1R3P2/8 b - - 0 1");
+    assert!(app.is_searching());
+    assert!(wait_for_idle(&mut app));
+    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    let info = app.live_info().expect("wac_230 should have analysis info");
+    assert!(
+        elapsed_ms >= 1800,
+        "expected wall-clock >= 1800ms, got {elapsed_ms}ms"
+    );
+    assert!(
+        info.time_ms >= 1800,
+        "expected displayed info.time_ms >= 1800ms, got {}ms",
+        info.time_ms
+    );
+    assert!(
+        info.pv.first().and_then(|uci| app.game.move_from_uci(uci)).is_some(),
+        "PV first move should be legal: {:?}",
+        info.pv
+    );
     app.quit_engine();
 }
 #[test]

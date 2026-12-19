@@ -92,6 +92,7 @@ pub struct BoardDraw<'a> {
     pub flipped: bool,
     pub last_move: Option<Move>,
     pub highlight: Option<Move>,
+    pub highlight_pending: bool,
     pub check: Option<Square>,
 }
 const PALETTE_CELL: f32 = 56.0;
@@ -271,14 +272,22 @@ pub fn draw(
         }
     }
     if let Some(mv) = draw.highlight {
+        let (color, width) = if draw.highlight_pending {
+            (
+                rgba(
+                    colors.highlight.r(),
+                    colors.highlight.g(),
+                    colors.highlight.b(),
+                    0x55,
+                ),
+                2.0_f32,
+            )
+        } else {
+            (colors.highlight, 3.0_f32)
+        };
         for sq in [mv.from(), Some(landing(&mv))].into_iter().flatten() {
             let rect = square_rect(board, sq, draw.flipped).shrink(2.0);
-            painter.rect_stroke(
-                rect,
-                4,
-                Stroke::new(3.0f32, colors.highlight),
-                StrokeKind::Inside,
-            );
+            painter.rect_stroke(rect, 4, Stroke::new(width, color), StrokeKind::Inside);
         }
     }
     let coord_font = FontId::new(13.0, FontFamily::Proportional);

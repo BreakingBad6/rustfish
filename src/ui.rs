@@ -26,12 +26,6 @@ const CONFIRM_WINDOW: Duration = Duration::from_secs(3);
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_engine();
-        let waiting = self.is_searching()
-            || matches!(self.engine_state, EngineState::Starting)
-            || self.message.is_some();
-        if waiting {
-            ctx.request_repaint_after(Duration::from_millis(120));
-        }
         let header = egui::Frame::default()
             .fill(BG)
             .inner_margin(Margin::symmetric(20, 10));
@@ -41,6 +35,31 @@ impl eframe::App for App {
         let center = egui::Frame::default()
             .fill(BG)
             .inner_margin(Margin::same(8));
+        let chart = egui::Frame::default()
+            .fill(BG)
+            .inner_margin(Margin::symmetric(12, 8));
+        if self.draft.is_none() && !ctx.wants_keyboard_input() && self.game.ply() > 0 {
+            let max_ply = self.game.ply();
+            let viewed = self.viewed_ply();
+            let target = ctx.input(|i| {
+                if i.key_pressed(egui::Key::ArrowLeft) {
+                    Some(viewed.saturating_sub(1))
+                } else if i.key_pressed(egui::Key::ArrowRight) {
+                    Some((viewed + 1).min(max_ply))
+                } else if i.key_pressed(egui::Key::Home) {
+                    Some(0)
+                } else if i.key_pressed(egui::Key::End) {
+                    Some(max_ply)
+                } else {
+                    None
+                }
+            });
+            if let Some(ply) = target {
+                if ply != viewed {
+                    self.set_view_ply(ply);
+                }
+            }
+        }
         egui::TopBottomPanel::top("rustfish-header")
             .frame(header)
             .show(ctx, |ui| self.header(ui));
@@ -49,12 +68,25 @@ impl eframe::App for App {
             .exact_width(SIDE_PANEL_WIDTH)
             .frame(side)
             .show(ctx, |ui| self.side_panel(ui));
+        if self.settings.show_eval_chart && self.draft.is_none() {
+            egui::TopBottomPanel::bottom("rustfish-eval-chart")
+                .resizable(true)
+                .default_height(175.0)
+                .height_range(120.0..=320.0)
+                .frame(chart)
+                .show(ctx, |ui| self.eval_chart_panel(ui));
+        }
         let board = egui::CentralPanel::default()
             .frame(center)
             .show(ctx, |ui| self.board_area(ui))
             .inner;
         self.promotion_dialog(ctx);
         self.result_banner(ctx, board);
+        if self.is_searching() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        } else if matches!(self.engine_state, EngineState::Starting) || self.message.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
     }
 }
 impl App {
@@ -81,6 +113,17 @@ impl App {
     fn status(&self) -> (String, Color32) {
         if self.draft.is_some() {
             return (self.tr("摆局面", "Setting up a position").to_owned(), TEXT);
+        }
+        if self.is_reviewing() {
+            return (
+                format!(
+                    "{} {} / {}",
+                    self.tr("复盘第", "Reviewing ply"),
+                    self.viewed_ply(),
+                    self.game.ply()
+                ),
+                ACCENT,
+            );
         }
         if let Some(result) = self.game.result() {
             let text = match result {
@@ -213,6 +256,7 @@ impl App {
         match self.active_kind() {
             Some(SearchKind::Play) => (self.tr("思考中…", "Thinking…"), GOOD),
             Some(SearchKind::Analyse) => (self.tr("分析中…", "Analysing…"), ACCENT),
+            Some(SearchKind::BatchAnalyse) => (self.tr("分析整局中…", "Analysing game…"), ACCENT),
             None => (self.tr("空闲", "Idle"), TEXT_DIM),
         }
     }
@@ -240,11 +284,35 @@ impl App {
                 EngineState::Failed { .. } => unreachable!("handled above"),
             };
             let (state_text, dot) = self.search_state();
+            let elapsed = self.search_elapsed_ms();
+            let status_display = match elapsed {
+                Some((elapsed_ms, total_ms)) => format!(
+                    "{state_text} {:.1} / {:.1} s",
+                    elapsed_ms.min(total_ms) as f32 / 1000.0,
+                    total_ms as f32 / 1000.0
+                ),
+                None => state_text.to_owned(),
+            };
             ui.horizontal(|ui| {
                 ui.label(RichText::new("●").color(dot));
                 ui.label(RichText::new(name).strong());
-                ui.label(RichText::new(state_text).color(TEXT_DIM));
+                ui.label(RichText::new(status_display).color(TEXT_DIM));
             });
+            if let Some((elapsed_ms, total_ms)) = elapsed {
+                ui.add_space(3.0);
+                let (bar_rect, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width().max(1.0), 4.0), Sense::hover());
+                let painter = ui.painter();
+                painter.rect_filled(bar_rect, 2.0, CARD_BORDER);
+                let progress = (elapsed_ms as f32 / total_ms.max(1) as f32).clamp(0.0, 1.0);
+                if progress > 0.0 {
+                    let fill_rect = Rect::from_min_size(
+                        bar_rect.min,
+                        vec2(bar_rect.width() * progress, bar_rect.height()),
+                    );
+                    painter.rect_filled(fill_rect, 2.0, dot);
+                }
+            }
             ui.add_space(6.0);
             ui.horizontal(|ui| match self.current_eval() {
                 Some(eval) => {
@@ -278,11 +346,19 @@ impl App {
                             self.tr("深度", "Depth"),
                             format!("{} ({})", info.depth, info.seldepth),
                         );
-                        stat(
-                            ui,
-                            self.tr("用时", "Time"),
-                            format!("{:.2} s", info.time_ms as f32 / 1000.0),
-                        );
+                        let time_value = if !self.is_searching()
+                            && info.mate.is_some()
+                            && info.time_ms + 200 < self.settings.move_time_ms
+                        {
+                            format!(
+                                "{:.2} s ({})",
+                                info.time_ms as f32 / 1000.0,
+                                self.tr("已算清杀棋", "mate found")
+                            )
+                        } else {
+                            format!("{:.2} s", info.time_ms as f32 / 1000.0)
+                        };
+                        stat(ui, self.tr("用时", "Time"), time_value);
                         stat(ui, self.tr("节点", "Nodes"), thousands(info.nodes));
                         stat(
                             ui,
@@ -397,6 +473,15 @@ impl App {
                     .small()
                     .color(TEXT_DIM),
                 );
+            } else {
+                ui.label(
+                    RichText::new(self.tr(
+                        "仅限制 AI 对手棋力，分析与提示始终使用最高棋力。",
+                        "Limits AI opponent only; analysis & hints always use full strength.",
+                    ))
+                    .small()
+                    .color(TEXT_DIM),
+                );
             }
             let time_label = self.tr("每步思考", "Think time").to_owned();
             let mut seconds = self.settings.move_time_ms as f32 / 1000.0;
@@ -426,6 +511,8 @@ impl App {
             if ui.checkbox(&mut self.settings.hints, hints).changed() {
                 self.settings_changed();
             }
+            let eval_chart = self.tr("显示对局评估折线面板", "Show evaluation chart panel");
+            ui.checkbox(&mut self.settings.show_eval_chart, eval_chart);
             let current = self.settings.theme;
             let mut chosen = current;
             ui.horizontal(|ui| {
@@ -500,17 +587,86 @@ impl App {
                     ui.ctx().copy_text(current_fen.clone());
                     self.notify(self.tr("FEN 已复制", "FEN copied to clipboard"));
                 }
+                let chart_label = self.tr("折线面板", "Eval chart");
+                let chart_button = if self.settings.show_eval_chart {
+                    primary_button(chart_label)
+                } else {
+                    egui::Button::new(chart_label)
+                };
+                if ui.add(chart_button).clicked() {
+                    self.settings.show_eval_chart = !self.settings.show_eval_chart;
+                }
             });
             ui.add_space(2.0);
-            egui::ScrollArea::vertical()
-                .max_height(90.0)
+            let pgn_hint = self.tr(
+                "输入或粘贴棋谱（如 1. e4 e5 2. Nf3），自动更新对局",
+                "Type or paste PGN (e.g. 1. e4 e5 2. Nf3) to update live",
+            );
+            let pasted = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
+            let submit_or_cancel = ui.input(|i| {
+                i.key_pressed(egui::Key::Escape)
+                    || (i.key_pressed(egui::Key::Enter) && !i.modifiers.shift)
+            });
+            let pgn_response = egui::ScrollArea::vertical()
+                .id_salt("rustfish-pgn-scroll")
+                .max_height(100.0)
                 .auto_shrink([false, true])
-                .stick_to_bottom(true)
                 .show(ui, |ui| {
                     ui.add(
-                        Label::new(RichText::new(pgn).monospace().size(13.5).color(TEXT)).wrap(),
-                    );
-                });
+                        egui::TextEdit::multiline(&mut self.pgn_input)
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(3)
+                            .font(egui::TextStyle::Monospace)
+                            .hint_text(pgn_hint),
+                    )
+                })
+                .inner;
+            let surrendered = pgn_response.has_focus() && submit_or_cancel;
+            if surrendered {
+                pgn_response.surrender_focus();
+            }
+            if pgn_response.changed() {
+                self.pgn_dirty = true;
+                if !pasted {
+                    self.pgn_editing = true;
+                }
+                self.apply_pgn_input(pasted);
+                if pasted && self.pgn_error.is_none() {
+                    pgn_response.surrender_focus();
+                }
+            }
+            if pgn_response.lost_focus() || surrendered {
+                self.finish_pgn_editing();
+            }
+            if let Some(err) = &self.pgn_error {
+                ui.add(
+                    Label::new(
+                        RichText::new(format!(
+                            "{}{err}",
+                            self.tr("棋谱解析中：", "Cannot parse move: ")
+                        ))
+                        .small()
+                        .color(BAD),
+                    )
+                    .wrap(),
+                );
+            } else if self.pgn_editing
+                && self.game.result().is_none()
+                && ((self.settings.side == Side::White && self.game.turn() == Color::Black)
+                    || (self.settings.side == Side::Black && self.game.turn() == Color::White))
+            {
+                ui.add(
+                    Label::new(
+                        RichText::new(self.tr(
+                            "继续输入棋谱，按 Enter 或点击棋盘让 AI 走棋",
+                            "Keep typing, or press Enter / click board for AI to move",
+                        ))
+                        .small()
+                        .color(TEXT_DIM),
+                    )
+                    .wrap(),
+                );
+            }
             let fen_hint = self.tr("粘贴 FEN 载入局面", "Paste a FEN to load");
             ui.horizontal(|ui| {
                 let load_label = self.tr("载入", "Load").to_owned();
@@ -525,13 +681,22 @@ impl App {
                 );
                 if response.changed() {
                     self.fen_dirty = true;
+                    if self.fen_input.trim() != current_fen
+                        && crate::game::Game::from_fen(&self.fen_input).is_ok()
+                    {
+                        let fen = self.fen_input.clone();
+                        self.load_fen(&fen);
+                    }
                 }
                 if !self.fen_dirty && self.fen_input != current_fen {
                     self.fen_input = current_fen.clone();
                 }
-                if ui
-                    .add_sized([button_width, 20.0], egui::Button::new(load_label))
-                    .clicked()
+                let enter_load =
+                    response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if enter_load
+                    || ui
+                        .add_sized([button_width, 20.0], egui::Button::new(load_label))
+                        .clicked()
                 {
                     let fen = std::mem::take(&mut self.fen_input);
                     self.fen_dirty = false;
@@ -574,12 +739,14 @@ impl App {
         if setting_up {
             self.draw_palette(ui, palette);
         }
-        let played = if setting_up {
+        let viewed = self.viewed_ply();
+        let reviewing = self.is_reviewing();
+        let played = if setting_up || reviewing {
             MoveList::new()
         } else {
             self.game.legal_moves()
         };
-        let pos = self.game.current();
+        let pos = self.game.position_at(viewed);
         let flipped = self.settings.flipped;
         let draw = match &self.draft {
             Some(draft) => BoardDraw {
@@ -588,14 +755,16 @@ impl App {
                 flipped,
                 last_move: None,
                 highlight: None,
+                highlight_pending: false,
                 check: None,
             },
             None => BoardDraw {
                 board: pos.board(),
                 legal: &played,
                 flipped,
-                last_move: self.game.last_move(),
+                last_move: self.game.last_move_at(viewed),
                 highlight: self.suggested_move(),
+                highlight_pending: self.active_kind() == Some(SearchKind::Analyse),
                 check: if pos.is_check() {
                     pos.board().king_of(pos.turn())
                 } else {
@@ -610,7 +779,7 @@ impl App {
         }
         if setting_up {
             self.handle_setup_input(ui.ctx(), board, palette);
-        } else {
+        } else if !reviewing {
             self.handle_board_input(ui.ctx(), board, &played);
         }
         board
@@ -657,9 +826,313 @@ impl App {
             StrokeKind::Inside,
         );
     }
+    fn eval_chart_panel(&mut self, ui: &mut Ui) {
+        if self
+            .selected_chart_game
+            .is_some_and(|idx| idx >= self.history.len())
+        {
+            self.selected_chart_game = None;
+        }
+        let mut load_history_idx = None;
+        let mut view_ply_target = None;
+        let mut close_panel = false;
+        let mut start_batch = false;
+        let mut stop_batch = false;
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(self.tr("对局评估折线", "Evaluation Chart"))
+                    .strong()
+                    .color(TEXT),
+            );
+            let current_text = format!(
+                "{} ({} {})",
+                self.tr("当前对局", "Current game"),
+                self.game.ply(),
+                self.tr("步", "plies")
+            );
+            let selected_text = match self.selected_chart_game {
+                None => current_text.clone(),
+                Some(idx) => {
+                    let rec = &self.history[idx];
+                    format!(
+                        "{} #{} ({} {}, {})",
+                        self.tr("对局", "Game"),
+                        rec.id,
+                        rec.game.ply(),
+                        self.tr("步", "plies"),
+                        rec.result
+                    )
+                }
+            };
+            let mut chosen = self.selected_chart_game;
+            egui::ComboBox::from_id_salt("rustfish-chart-game")
+                .selected_text(selected_text)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut chosen, None, current_text);
+                    for (idx, rec) in self.history.iter().enumerate().rev() {
+                        let label = format!(
+                            "{} #{} ({} {}, {})",
+                            self.tr("对局", "Game"),
+                            rec.id,
+                            rec.game.ply(),
+                            self.tr("步", "plies"),
+                            rec.result
+                        );
+                        ui.selectable_value(&mut chosen, Some(idx), label);
+                    }
+                });
+            self.selected_chart_game = chosen;
+            match self.selected_chart_game {
+                Some(idx) => {
+                    if ui
+                        .button(self.tr("载入到棋盘", "Load on board"))
+                        .clicked()
+                    {
+                        load_history_idx = Some(idx);
+                    }
+                }
+                None => {
+                    if let Some((done, total)) = self.batch_progress() {
+                        if ui
+                            .button(format!("{} ({done}/{total})", self.tr("停止分析", "Stop")))
+                            .clicked()
+                        {
+                            stop_batch = true;
+                        }
+                    } else if ui
+                        .add_enabled(
+                            self.game.ply() > 0 || self.game.evals[0].is_none(),
+                            egui::Button::new(self.tr("分析整局", "Analyse game")),
+                        )
+                        .clicked()
+                    {
+                        start_batch = true;
+                    }
+                    if self.is_reviewing()
+                        && ui.button(self.tr("回到最新", "Back to latest")).clicked()
+                    {
+                        view_ply_target = Some(self.game.ply());
+                    }
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("✕").clicked() {
+                    close_panel = true;
+                }
+            });
+        });
+        ui.add_space(4.0);
+        let chart_size = ui.available_size();
+        let (outer, response) =
+            ui.allocate_exact_size(vec2(chart_size.x.max(80.0), chart_size.y.max(64.0)), Sense::click_and_drag());
+        let painter = ui.painter_at(outer);
+        painter.rect(
+            outer,
+            8,
+            CARD,
+            Stroke::new(1.0_f32, CARD_BORDER),
+            StrokeKind::Inside,
+        );
+        let plot = Rect::from_min_max(
+            pos2(outer.left() + 34.0, outer.top() + 8.0),
+            pos2(outer.right() - 10.0, outer.bottom() - 18.0),
+        );
+        if plot.width() > 20.0 && plot.height() > 20.0 {
+            let y_mid = plot.center().y;
+            let half_h = plot.height() / 2.0 - 3.0;
+            let norm_to_y = |norm: f32| y_mid - norm * half_h;
+            let grid_norm = (3.0_f32 / 4.5_f32).tanh();
+            let axis_font = egui::FontId::new(11.0, egui::FontFamily::Monospace);
+            for (norm, label, stroke) in [
+                (
+                    grid_norm,
+                    "+3",
+                    Stroke::new(1.0_f32, Color32::from_rgb(0xEC, 0xE7, 0xDD)),
+                ),
+                (
+                    0.0,
+                    "0",
+                    Stroke::new(1.2_f32, Color32::from_rgb(0xC9, 0xC2, 0xB4)),
+                ),
+                (
+                    -grid_norm,
+                    "-3",
+                    Stroke::new(1.0_f32, Color32::from_rgb(0xEC, 0xE7, 0xDD)),
+                ),
+            ] {
+                let y = norm_to_y(norm);
+                painter.line_segment([pos2(plot.left(), y), pos2(plot.right(), y)], stroke);
+                painter.text(
+                    pos2(plot.left() - 6.0, y),
+                    Align2::RIGHT_CENTER,
+                    label,
+                    axis_font.clone(),
+                    TEXT_DIM,
+                );
+            }
+            let target_game = match self.selected_chart_game {
+                Some(idx) => &self.history[idx].game,
+                None => &self.game,
+            };
+            let max_ply = target_game.ply();
+            let denom = max_ply.max(1) as f32;
+            let ply_to_x = |ply: usize| plot.left() + (ply as f32 / denom) * plot.width();
+            let points: Vec<(usize, Pos2, Eval)> = (0..=max_ply)
+                .filter_map(|ply| {
+                    let eval = target_game.evals[ply]?;
+                    Some((ply, pos2(ply_to_x(ply), norm_to_y(eval_to_chart_y(eval))), eval))
+                })
+                .collect();
+            if points.is_empty() {
+                painter.text(
+                    plot.center(),
+                    Align2::CENTER_CENTER,
+                    self.tr("暂无评估数据，点击「分析整局」生成", "No evaluations yet. Click Analyse game."),
+                    egui::FontId::new(13.0, egui::FontFamily::Proportional),
+                    TEXT_DIM,
+                );
+            } else {
+                let white_fill = Color32::from_rgba_unmultiplied(0x1F, 0x6F, 0xEB, 0x2C);
+                let black_fill = Color32::from_rgba_unmultiplied(0x2B, 0x27, 0x22, 0x36);
+                for pair in points.windows(2) {
+                    let p0 = pair[0].1;
+                    let p1 = pair[1].1;
+                    paint_eval_area_segment(&painter, p0, p1, y_mid, white_fill, black_fill);
+                    painter.line_segment([p0, p1], Stroke::new(2.0_f32, ACCENT));
+                }
+                for &(ply, pos, _) in &points {
+                    let full = target_game.eval_full[ply];
+                    let fill = if full { ACCENT } else { CARD };
+                    let stroke_color = if full {
+                        CARD
+                    } else {
+                        Color32::from_rgba_unmultiplied(0x1F, 0x6F, 0xEB, 0xB0)
+                    };
+                    painter.circle_filled(pos, 2.5, fill);
+                    painter.circle_stroke(pos, 2.5, Stroke::new(1.0_f32, stroke_color));
+                }
+                if self.selected_chart_game.is_none() {
+                    let viewed = self.viewed_ply();
+                    let vx = ply_to_x(viewed);
+                    painter.line_segment(
+                        [pos2(vx, plot.top()), pos2(vx, plot.bottom())],
+                        Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(0x1F, 0x6F, 0xEB, 0x90)),
+                    );
+                    if let Some(&(_, pos, _)) = points.iter().find(|&&(p, _, _)| p == viewed) {
+                        painter.circle_filled(pos, 4.5, CARD);
+                        painter.circle_stroke(pos, 4.5, Stroke::new(2.0_f32, ACCENT));
+                    }
+                }
+                let step = [1usize, 2, 4, 6, 10, 20, 40, 80]
+                    .into_iter()
+                    .find(|&s| max_ply / s <= 10)
+                    .unwrap_or((max_ply / 8).max(1));
+                let mut tick = 0usize;
+                while tick <= max_ply {
+                    let tx = ply_to_x(tick);
+                    painter.text(
+                        pos2(tx, plot.bottom() + 9.0),
+                        Align2::CENTER_CENTER,
+                        tick.to_string(),
+                        axis_font.clone(),
+                        TEXT_DIM,
+                    );
+                    if tick == max_ply {
+                        break;
+                    }
+                    let next = tick + step;
+                    if next >= max_ply {
+                        if max_ply - tick > step / 2 {
+                            tick = max_ply;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        tick = next;
+                    }
+                }
+            }
+            if let Some(ptr) = response.hover_pos().filter(|p| plot.contains(*p)) {
+                let hover_ply = (((ptr.x - plot.left()) / plot.width()) * max_ply as f32)
+                    .round()
+                    .clamp(0.0, max_ply as f32) as usize;
+                let hx = ply_to_x(hover_ply);
+                painter.line_segment(
+                    [pos2(hx, plot.top()), pos2(hx, plot.bottom())],
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0x7B, 0x74, 0x69, 0x90)),
+                );
+                if let Some(eval) = target_game.evals[hover_ply] {
+                    let hy = norm_to_y(eval_to_chart_y(eval));
+                    painter.circle_filled(pos2(hx, hy), 4.0, ACCENT);
+                }
+                let move_text = if hover_ply == 0 {
+                    self.tr("初始局面", "Start").to_owned()
+                } else {
+                    target_game.move_label(hover_ply)
+                };
+                let eval_text = match target_game.evals[hover_ply] {
+                    Some(eval) => {
+                        let suffix = if target_game.eval_full[hover_ply] {
+                            ""
+                        } else {
+                            "*"
+                        };
+                        format!("{}{suffix}", format_eval_short(eval))
+                    }
+                    None => self.tr("暂无评估", "N/A").to_owned(),
+                };
+                let pill_text = format!("{move_text}  {eval_text}");
+                let galley = painter.layout_no_wrap(
+                    pill_text,
+                    egui::FontId::new(12.0, egui::FontFamily::Monospace),
+                    TEXT,
+                );
+                let pill_size = galley.size() + vec2(12.0, 6.0);
+                let pill_x = (hx - pill_size.x / 2.0)
+                    .clamp(plot.left(), (plot.right() - pill_size.x).max(plot.left()));
+                let pill_rect =
+                    Rect::from_min_size(pos2(pill_x, plot.top() + 2.0), pill_size);
+                painter.rect(
+                    pill_rect,
+                    5,
+                    Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 0xE8),
+                    Stroke::new(1.0_f32, CARD_BORDER),
+                    StrokeKind::Inside,
+                );
+                painter.galley(pill_rect.min + vec2(6.0, 3.0), galley, TEXT);
+                if self.selected_chart_game.is_none()
+                    && (response.clicked() || response.dragged())
+                    && hover_ply != self.viewed_ply()
+                {
+                    view_ply_target = Some(hover_ply);
+                }
+            }
+        }
+        if let Some(idx) = load_history_idx {
+            self.load_history_game(idx);
+        } else {
+            if let Some(ply) = view_ply_target {
+                self.set_view_ply(ply);
+            }
+            if start_batch {
+                self.start_batch_analysis();
+            }
+            if stop_batch {
+                self.stop_batch_analysis();
+            }
+        }
+        if close_panel {
+            self.settings.show_eval_chart = false;
+        }
+    }
     fn suggested_move(&self) -> Option<Move> {
         let info = self.live_info()?;
-        self.game.move_from_uci(info.pv.first()?)
+        info.pv
+            .first()?
+            .parse::<UciMove>()
+            .ok()?
+            .to_move(self.game.position_at(self.viewed_ply()))
+            .ok()
     }
     fn dragged_piece(&self) -> Option<(Pos2, Piece)> {
         let piece = if let Some(piece) = self.palette_drag {
@@ -674,7 +1147,7 @@ impl App {
         Some((self.board.drag_pos?, piece))
     }
     fn result_banner(&mut self, ctx: &egui::Context, board: Rect) {
-        if self.draft.is_some() {
+        if self.draft.is_some() || self.is_reviewing() {
             return;
         }
         let Some(result) = self.game.result() else {
@@ -799,10 +1272,24 @@ impl App {
                 };
                 (score, description.to_owned(), BAD)
             }
+            Eval::Checkmate(winner) => {
+                let (score, description) = if winner == Color::White {
+                    (
+                        "1-0",
+                        self.tr("白方已将死对方", "White won by checkmate"),
+                    )
+                } else {
+                    (
+                        "0-1",
+                        self.tr("黑方已将死对方", "Black won by checkmate"),
+                    )
+                };
+                (score.to_owned(), description.to_owned(), BAD)
+            }
         }
     }
     fn pv_san(&self, pv: &[String]) -> String {
-        let mut pos = self.game.current().clone();
+        let mut pos = self.game.position_at(self.viewed_ply()).clone();
         let mut fullmove = pos.fullmoves().get();
         let mut parts = Vec::new();
         for uci in pv {
@@ -893,11 +1380,99 @@ fn white_share(eval: Eval) -> f32 {
                 0.01
             }
         }
+        Eval::Checkmate(Color::White) => 0.99,
+        Eval::Checkmate(Color::Black) => 0.01,
+    }
+}
+fn eval_to_chart_y(eval: Eval) -> f32 {
+    match eval {
+        Eval::Pawns(pawns) => (pawns / 4.5).tanh().clamp(-0.98, 0.98),
+        Eval::Mate(moves) => {
+            if moves > 0 {
+                1.0
+            } else {
+                -1.0
+            }
+        }
+        Eval::Checkmate(Color::White) => 1.0,
+        Eval::Checkmate(Color::Black) => -1.0,
+    }
+}
+fn format_eval_short(eval: Eval) -> String {
+    match eval {
+        Eval::Pawns(pawns) => format!("{pawns:+.2}"),
+        Eval::Mate(moves) => {
+            if moves > 0 {
+                format!("M{moves}")
+            } else {
+                format!("-M{}", -moves)
+            }
+        }
+        Eval::Checkmate(Color::White) => "1-0".to_owned(),
+        Eval::Checkmate(Color::Black) => "0-1".to_owned(),
+    }
+}
+fn paint_eval_area_segment(
+    painter: &egui::Painter,
+    p0: Pos2,
+    p1: Pos2,
+    y_mid: f32,
+    white_fill: Color32,
+    black_fill: Color32,
+) {
+    let d0 = p0.y - y_mid;
+    let d1 = p1.y - y_mid;
+    if d0 == 0.0 && d1 == 0.0 {
+        return;
+    }
+    if d0 <= 0.0 && d1 <= 0.0 {
+        painter.add(egui::Shape::convex_polygon(
+            vec![pos2(p0.x, y_mid), p0, p1, pos2(p1.x, y_mid)],
+            white_fill,
+            Stroke::NONE,
+        ));
+    } else if d0 >= 0.0 && d1 >= 0.0 {
+        painter.add(egui::Shape::convex_polygon(
+            vec![pos2(p0.x, y_mid), pos2(p1.x, y_mid), p1, p0],
+            black_fill,
+            Stroke::NONE,
+        ));
+    } else {
+        let t = (y_mid - p0.y) / (p1.y - p0.y);
+        let xm = p0.x + (p1.x - p0.x) * t;
+        let fill0 = if d0 < 0.0 { white_fill } else { black_fill };
+        let fill1 = if d1 < 0.0 { white_fill } else { black_fill };
+        painter.add(egui::Shape::convex_polygon(
+            vec![pos2(p0.x, y_mid), p0, pos2(xm, y_mid)],
+            fill0,
+            Stroke::NONE,
+        ));
+        painter.add(egui::Shape::convex_polygon(
+            vec![pos2(xm, y_mid), p1, pos2(p1.x, y_mid)],
+            fill1,
+            Stroke::NONE,
+        ));
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn chart_eval_mapping_and_formatting() {
+        assert!((eval_to_chart_y(Eval::Pawns(0.0))).abs() < 1e-6);
+        assert!(eval_to_chart_y(Eval::Pawns(3.0)) > eval_to_chart_y(Eval::Pawns(1.0)));
+        assert!(eval_to_chart_y(Eval::Pawns(-3.0)) < eval_to_chart_y(Eval::Pawns(-1.0)));
+        assert_eq!(eval_to_chart_y(Eval::Mate(2)), 1.0);
+        assert_eq!(eval_to_chart_y(Eval::Mate(-4)), -1.0);
+        assert_eq!(eval_to_chart_y(Eval::Checkmate(Color::White)), 1.0);
+        assert_eq!(eval_to_chart_y(Eval::Checkmate(Color::Black)), -1.0);
+        assert_eq!(format_eval_short(Eval::Pawns(0.45)), "+0.45");
+        assert_eq!(format_eval_short(Eval::Pawns(-1.2)), "-1.20");
+        assert_eq!(format_eval_short(Eval::Mate(3)), "M3");
+        assert_eq!(format_eval_short(Eval::Mate(-2)), "-M2");
+        assert_eq!(format_eval_short(Eval::Checkmate(Color::White)), "1-0");
+        assert_eq!(format_eval_short(Eval::Checkmate(Color::Black)), "0-1");
+    }
     #[test]
     fn numbers_are_formatted_for_humans() {
         assert_eq!(thousands(0), "0");

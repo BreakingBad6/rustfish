@@ -44,6 +44,25 @@ impl EngineSettings {
         commands.push(format!("setoption name Hash value {}", self.hash_mb));
         commands
     }
+    fn diff_commands(&self, applied: &EngineSettings) -> Vec<String> {
+        let mut commands = Vec::new();
+        if self.elo != applied.elo {
+            match self.elo {
+                Some(elo) => {
+                    commands.push("setoption name UCI_LimitStrength value true".to_owned());
+                    commands.push(format!("setoption name UCI_Elo value {elo}"));
+                }
+                None => commands.push("setoption name UCI_LimitStrength value false".to_owned()),
+            }
+        }
+        if self.threads != applied.threads {
+            commands.push(format!("setoption name Threads value {}", self.threads));
+        }
+        if self.hash_mb != applied.hash_mb {
+            commands.push(format!("setoption name Hash value {}", self.hash_mb));
+        }
+        commands
+    }
 }
 #[derive(Debug, PartialEq)]
 pub enum EngineEvent {
@@ -71,9 +90,11 @@ pub struct Engine {
     name: String,
     searching: Option<u64>,
     queued_search: Option<QueuedSearch>,
+    last_bound: Option<(u64, SearchInfo)>,
     stop_sent: bool,
     next_search: u64,
     settings: EngineSettings,
+    applied_settings: Option<EngineSettings>,
     settings_dirty: bool,
     new_game_pending: bool,
     failed: Option<String>,
@@ -113,9 +134,11 @@ impl Engine {
             name: String::new(),
             searching: None,
             queued_search: None,
+            last_bound: None,
             stop_sent: false,
             next_search: 0,
             settings: EngineSettings::default(),
+            applied_settings: None,
             settings_dirty: false,
             new_game_pending: false,
             failed: None,
@@ -201,7 +224,15 @@ impl Engine {
         self.stdin = None;
         self.searching = None;
         self.queued_search = None;
+        self.last_bound = None;
         self.stop_sent = false;
+    }
+    pub fn take_last_bound(&mut self, search: u64) -> Option<SearchInfo> {
+        if self.last_bound.as_ref().is_some_and(|(id, _)| *id == search) {
+            self.last_bound.take().map(|(_, info)| info)
+        } else {
+            None
+        }
     }
     fn apply_pending(&mut self) -> Result<(), String> {
         if self.searching.is_some() || !self.ready {
@@ -214,7 +245,12 @@ impl Engine {
         }
         if self.settings_dirty {
             self.settings_dirty = false;
-            commands.extend(self.settings.commands());
+            let diff = match self.applied_settings {
+                Some(prev) => self.settings.diff_commands(&prev),
+                None => self.settings.commands(),
+            };
+            commands.extend(diff);
+            self.applied_settings = Some(self.settings);
         }
         if !commands.is_empty() {
             commands.push("isready".to_owned());
@@ -233,6 +269,7 @@ impl Engine {
             self.send(&format!("position {}", next.position))?;
             self.send(&format!("go {}", next.go))?;
             self.searching = Some(next.id);
+            self.last_bound = None;
             self.stop_sent = false;
         }
         Ok(())
@@ -248,6 +285,7 @@ impl Engine {
             }
             "uciok" => {
                 self.ready = true;
+                self.applied_settings = None;
                 self.settings_dirty = true;
                 let _ = self.flush_idle();
                 Some(EngineEvent::Ready {
@@ -292,9 +330,13 @@ impl Engine {
                 _ => {}
             }
         }
-        if is_bound || info.pv.is_empty() {
+        if info.pv.is_empty() {
+            None
+        } else if is_bound {
+            self.last_bound = Some((self.searching.unwrap_or(0), info));
             None
         } else {
+            self.last_bound = None;
             Some(EngineEvent::Info {
                 search: self.searching.unwrap_or(0),
                 info,
@@ -361,9 +403,11 @@ mod tests {
             name: String::new(),
             searching: None,
             queued_search: None,
+            last_bound: None,
             stop_sent: false,
             next_search: 0,
             settings: EngineSettings::default(),
+            applied_settings: None,
             settings_dirty: false,
             new_game_pending: false,
             failed: None,
@@ -536,5 +580,79 @@ mod tests {
             ]
         );
         assert!(!engine.is_searching());
+    }
+    #[test]
+    fn changing_only_elo_does_not_resend_threads_or_hash() {
+        let (mut engine, writer) = recorded_engine();
+        engine.ready = false;
+        assert_eq!(
+            engine.handle_line("uciok"),
+            Some(EngineEvent::Ready {
+                name: String::new(),
+            })
+        );
+        assert_eq!(
+            writer.lines(),
+            [
+                "setoption name UCI_LimitStrength value true",
+                "setoption name UCI_Elo value 1500",
+                "setoption name Threads value 1",
+                "setoption name Hash value 256",
+                "isready",
+            ]
+        );
+        writer.clear();
+
+        engine.set_settings(EngineSettings {
+            elo: None,
+            threads: 1,
+            hash_mb: 256,
+        });
+        assert_eq!(
+            writer.lines(),
+            ["setoption name UCI_LimitStrength value false", "isready"]
+        );
+        writer.clear();
+
+        engine.set_settings(EngineSettings {
+            elo: Some(1500),
+            threads: 1,
+            hash_mb: 256,
+        });
+        assert_eq!(
+            writer.lines(),
+            [
+                "setoption name UCI_LimitStrength value true",
+                "setoption name UCI_Elo value 1500",
+                "isready",
+            ]
+        );
+    }
+    #[test]
+    fn bound_info_is_saved_for_bestmove_reconciliation() {
+        let mut engine = engine();
+        engine.searching = Some(42);
+        assert!(engine
+            .handle_line(
+                "info depth 20 seldepth 31 multipv 1 score cp 65 upperbound nodes 8000000 nps 4000000 time 2001 pv b7h7 b2b1"
+            )
+            .is_none());
+        assert_eq!(engine.take_last_bound(99), None);
+        let saved = engine
+            .take_last_bound(42)
+            .expect("bound info should be saved for search 42");
+        assert_eq!(saved.depth, 20);
+        assert_eq!(saved.time_ms, 2001);
+        assert_eq!(saved.pv, ["b7h7", "b2b1"]);
+        assert_eq!(engine.take_last_bound(42), None);
+
+        // Bound followed by exact line clears last_bound
+        assert!(engine
+            .handle_line("info depth 20 score cp 50 lowerbound nodes 100 time 1500 pv e2e4")
+            .is_none());
+        assert!(engine
+            .handle_line("info depth 20 score cp 55 nodes 120 time 1600 pv e2e4 e7e5")
+            .is_some());
+        assert_eq!(engine.take_last_bound(42), None);
     }
 }
